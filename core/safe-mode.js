@@ -24,6 +24,10 @@ export const DESTRUCTIVE_TOOLS = [
   'move_friend_group',        // 好友分组间移动（同上：删旧建新非原子）
   'clear_favorite_group',     // 清空收藏分组内全部收藏（批量删除）
   'leave_group',              // 退出群组（移除成员身份）
+  'set_group_announcement',   // 发布/覆盖群公告（legacy 单公告槽不可逆覆盖）
+  'delete_group_announcement',// 删除群公告（不可恢复）
+  'update_group_post',        // 原地改单条群帖子（不可逆覆盖）
+  'delete_group_post',        // 删除单条群帖子（不可恢复）
   'decline_friend_request',   // 拒绝好友请求（清除通知，不可逆）
   'hide_notification',        // 隐藏/清除通知（旧 v1 hide 即删除）
   'remove_from_backlog',      // 移出待逛列表（本地）
