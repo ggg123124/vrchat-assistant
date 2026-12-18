@@ -1,4 +1,5 @@
-node_modules
+# 排除根级、官方插件及前端依赖
+**/node_modules
 .git
 .env
 .env.*
@@ -12,4 +13,3 @@ service-logs
 .system_generated
 # 前端产物以 builder 阶段为准（issue #186）
 plugins/official/web-dashboard/ui/dist
-plugins/official/web-dashboard/ui/node_modules
