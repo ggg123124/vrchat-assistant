@@ -10,7 +10,8 @@
  */
 import http from 'node:http';
 import https from 'node:https';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync, statSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { recordOpsLog } from './core/ops-log.js';
 import { getLogger } from './core/logger.js';
 
@@ -156,10 +157,37 @@ export class VrchatApiClient {
     return false;
   }
 
-  saveCookieToFile(path) {
-    this._cookiePath = path || this._cookiePath;
-    if (this._cookiePath) {
-      writeFileSync(this._cookiePath, this.authCookie);
+  saveCookieToFile(cookiePath) {
+    this._cookiePath = cookiePath || this._cookiePath;
+    if (!this._cookiePath) return;
+    const dir = dirname(this._cookiePath);
+    if (dir && dir !== '.' && dir !== dirname(dir)) {
+      try {
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
+        chmodSync(dir, 0o700);
+      } catch (dirErr) {
+        log.warn(`[auth] cookie 目录权限未能收紧到 700（${dirErr.message}）：${dir}`);
+      }
+    }
+    try {
+      writeFileSync(this._cookiePath, this.authCookie, { mode: 0o600 });
+      chmodSync(this._cookiePath, 0o600);
+    } catch (err) {
+      log.warn(`[auth] cookie 文件写入或收紧权限失败（${err.message}）：${this._cookiePath}`);
+      return;
+    }
+    if (process.platform !== 'win32') {
+      try {
+        const mode = statSync(this._cookiePath).mode & 0o777;
+        if (mode & 0o077) {
+          log.warn(
+            `[auth] cookie 文件权限仍为 ${mode.toString(8).padStart(3, '0')}，未能收紧到 600：${this._cookiePath}`
+            + '（该文件里是有效登录凭据，请手动 chmod）'
+          );
+        }
+      } catch (err) {
+        log.warn(`[auth] 检查 cookie 文件权限失败（${err.message}）：${this._cookiePath}`);
+      }
     }
   }
 
