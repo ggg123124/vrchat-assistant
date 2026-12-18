@@ -52,23 +52,69 @@ export function buildHealthStatus({ ctx: c, storage, rateLimiter, wsManager, fri
 const logMCP = getLogger('mcp');
 const logApp = getLogger('app');
 
-// ── MCP 会话管理 ──
+// ── MCP 会话管理（有界容量 + TTL 过期 + LRU 淘汰）──
+const DEFAULT_MCP_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MCP_MAX_SESSIONS = 200;
+const DEFAULT_MCP_MAX_BODY_BYTES = 1_000_000;
+
+function parsePositiveIntEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const t = Math.trunc(n);
+  return t > 0 ? t : fallback;
+}
+
 const sessions = new Map();
 
 class McpSession {
-  constructor() {
+  constructor(now = Date.now()) {
     this.id = randomUUID();
     this.initialized = false;
+    this.lastAccessedAt = now;
   }
 }
 
-function getOrCreateSession(sessionId) {
-  if (!sessionId || !sessions.has(sessionId)) {
-    const s = new McpSession();
-    sessions.set(s.id, s);
-    return s;
+function pruneExpiredSessions(now, ttlMs) {
+  for (const [id, session] of sessions) {
+    if (now - session.lastAccessedAt >= ttlMs) {
+      sessions.delete(id);
+    }
   }
-  return sessions.get(sessionId);
+}
+
+function getOrCreateSession(sessionId, now = Date.now()) {
+  const ttlMs = parsePositiveIntEnv('VRC_MONITOR_MCP_SESSION_TTL_MS', DEFAULT_MCP_SESSION_TTL_MS);
+  const maxSessions = parsePositiveIntEnv('VRC_MONITOR_MCP_MAX_SESSIONS', DEFAULT_MCP_MAX_SESSIONS);
+  pruneExpiredSessions(now, ttlMs);
+
+  if (sessionId && sessions.has(sessionId)) {
+    const existing = sessions.get(sessionId);
+    existing.lastAccessedAt = now;
+    // 刷新 LRU 顺序：删除并重新插入到 Map 尾部
+    sessions.delete(sessionId);
+    sessions.set(sessionId, existing);
+    return existing;
+  }
+
+  while (sessions.size >= maxSessions) {
+    const oldestId = sessions.keys().next().value;
+    if (!oldestId) break;
+    sessions.delete(oldestId);
+  }
+
+  const s = new McpSession(now);
+  sessions.set(s.id, s);
+  return s;
+}
+
+export function getMcpSessionCount() {
+  return sessions.size;
+}
+
+export function clearMcpSessions() {
+  sessions.clear();
 }
 
 // ── SSE 响应辅助 ──
@@ -197,6 +243,11 @@ async function handleRequest(req, res) {
 
   // MCP session termination（SDK 关闭连接时调用，2026-08-17 加：之前 404 导致客户端 warning）
   if (req.method === 'DELETE' && pathname === '/mcp') {
+    const rawId = req.headers['mcp-session-id'];
+    const sessionId = Array.isArray(rawId) ? rawId[0] : rawId;
+    if (sessionId) {
+      sessions.delete(sessionId);
+    }
     res.writeHead(204);
     res.end();
     return;
@@ -208,12 +259,62 @@ async function handleRequest(req, res) {
     return;
   }
 
-  let body = '';
-  req.on('data', (chunk) => body += chunk);
+  const maxBodyBytes = parsePositiveIntEnv('VRC_MONITOR_MCP_MAX_BODY_BYTES', DEFAULT_MCP_MAX_BODY_BYTES);
+  const chunks = [];
+  let totalBytes = 0;
+  let tooLarge = false;
+
+  const rejectTooLarge = () => {
+    if (tooLarge) return;
+    tooLarge = true;
+    chunks.length = 0;
+    if (!res.headersSent) {
+      const errBody = JSON.stringify({
+        error: 'Payload Too Large',
+        message: `MCP 请求体超过上限（${maxBodyBytes} 字节）`,
+      });
+      res.writeHead(413, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(errBody),
+        'Connection': 'close',
+        ...NOSNIFF,
+      });
+      res.end(errBody, () => {
+        if (!req.destroyed) req.destroy();
+      });
+    } else if (!req.destroyed) {
+      req.destroy();
+    }
+  };
+
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
+    rejectTooLarge();
+    return;
+  }
+
+  req.on('data', (chunk) => {
+    if (tooLarge) return;
+    const len = Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+    totalBytes += len;
+    if (totalBytes > maxBodyBytes) {
+      rejectTooLarge();
+      return;
+    }
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  });
+  req.on('error', (err) => {
+    if (tooLarge) return;
+    log(`Request stream error: ${err.message}`);
+  });
   req.on('end', async () => {
+    if (tooLarge) return;
     try {
+      const body = Buffer.concat(chunks).toString('utf-8');
+      chunks.length = 0;
       const rpc = JSON.parse(body);
-      const sessionId = req.headers['mcp-session-id'];
+      const rawId = req.headers['mcp-session-id'];
+      const sessionId = Array.isArray(rawId) ? rawId[0] : rawId;
       const session = getOrCreateSession(sessionId);
       logMCP.debug(`MCP ${rpc.method || '?'} ${body.slice(0, 60)}...`);
       await handleRpc(rpc, session, res);
