@@ -221,3 +221,42 @@ test('POST /mcp 超过 VRC_MONITOR_MCP_MAX_BODY_BYTES 返回 HTTP 413（流式�
     assert.match(res413Chunked.data, /128/);
   });
 });
+
+test('环境变量配置为 (0, 1) 小数或非法值时回落默认正整数阈值（不截断为 0）', async () => {
+  await withServer(
+    {
+      VRC_MONITOR_MCP_MAX_SESSIONS: '0.5',
+      VRC_MONITOR_MCP_SESSION_TTL_MS: '0.5',
+      VRC_MONITOR_MCP_MAX_BODY_BYTES: '0.5',
+    },
+    async (request) => {
+      const r1 = await request('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: mcpPingBody(1),
+      });
+      assert.equal(r1.status, 200);
+      const s1 = r1.headers['mcp-session-id'];
+      assert.ok(s1);
+
+      const r2 = await request('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: mcpPingBody(2),
+      });
+      assert.equal(r2.status, 200);
+      const s2 = r2.headers['mcp-session-id'];
+      assert.ok(s2);
+      assert.notEqual(s2, s1);
+      assert.equal(getMcpSessionCount(), 2, '0.5 应回落默认 maxSessions=200 而非截断为 0');
+
+      const r1Again = await request('/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Mcp-Session-Id': s1 },
+        body: mcpPingBody(3),
+      });
+      assert.equal(r1Again.status, 200);
+      assert.equal(r1Again.headers['mcp-session-id'], s1, '0.5 TTL 应回落默认 24h，首会话应保留');
+    }
+  );
+});

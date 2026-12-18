@@ -61,7 +61,9 @@ function parsePositiveIntEnv(name, fallback) {
   const raw = process.env[name];
   if (raw === undefined || raw === '') return fallback;
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : fallback;
+  if (!Number.isFinite(n)) return fallback;
+  const t = Math.trunc(n);
+  return t > 0 ? t : fallback;
 }
 
 const sessions = new Map();
