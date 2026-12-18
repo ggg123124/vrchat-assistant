@@ -92,6 +92,7 @@ export default function register(api) {
         'screen_name'
       ]
     },
+    destructive: true,
     handler: async (args) => api.consume('x.removeCreator', args)
   });
 

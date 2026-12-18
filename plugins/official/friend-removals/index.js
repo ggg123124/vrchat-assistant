@@ -47,11 +47,21 @@ export default function register(api) {
           break;
         }
         const evs = Array.isArray(r?.events) ? r.events : [];
+        if (evs.length === 0) break;
         raw.push(...evs);
         if (evs.length < PAGE) break; // 无更多
+        if (since) {
+          // 核心按时间倒序返回，当本页最旧事件已早于 since 时早退，避免翻满 50 页
+          let oldest = '';
+          for (const e of evs) {
+            const ts = e.created_at || e.createdAt || '';
+            if (ts && (!oldest || ts < oldest)) oldest = ts;
+          }
+          if (oldest && oldest < since) break;
+        }
       }
       // days 窗口过滤（仅当给出 days）
-      const inWindow = since ? raw.filter((e) => (e.created_at || '') >= since) : raw;
+      const inWindow = since ? raw.filter((e) => (e.created_at || e.createdAt || '') >= since) : raw;
       const pageItems = inWindow.slice(off, off + cap);
 
       // 2) 昵称表一次拿全
