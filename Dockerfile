@@ -16,6 +16,8 @@ COPY package*.json ./
 RUN npm install --omit=dev
 
 COPY . .
+# 安装官方插件自带的第三方生产依赖（如 emoji-notes 依赖 pinyin-pro；.dockerignore 排除了 node_modules）
+RUN for d in plugins/official/*; do if [ -f "$d/package.json" ]; then npm ci --omit=dev --prefix "$d"; fi; done
 # 前端产物：dist 已出库（.dockerignore 排除），以 builder 阶段产物为准（防「源码有功能、产物没有」）
 COPY --from=ui-builder /app/plugins/official/web-dashboard/ui/dist ./plugins/official/web-dashboard/ui/dist
 
