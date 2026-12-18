@@ -1,10 +1,11 @@
 import { parseLimit, readJsonBody, sendJson } from '../http.js';
-import { getCached, setCached } from '../state.js';
+import { CACHE_TTLS, getCached, persistGet, persistSet, setBoundedMap, setCached, singleflight } from '../state.js';
 
 export function registerSocialRoutes(api, dashboardState) {
   // groups 缓存（VRChat API 限流，用户群组少变：10 分钟 + stale-while-revalidate，对齐 VRCX 本地库思路）
   const groupsCache = new Map();
   const GROUPS_TTL = 10 * 60_000;
+  const GROUPS_CACHE_MAX = 200;
   // 最近一起玩（右侧栏「最近一起玩」区）：get_recent_cooplay 是纯 DB 聚合（周报同屏引擎），
   // 但 7 天窗口逐日查询不轻，缓存 10 分钟避免 30s 自动刷新反复扫库
   api.http.registerRoute({
@@ -14,12 +15,21 @@ export function registerSocialRoutes(api, dashboardState) {
       const url = new URL(req.url, 'http://localhost');
       const days = Math.min(Math.max(Number.parseInt(url.searchParams.get('days') || '7', 10) || 7, 1), 90);
       const limit = parseLimit(url.searchParams.get('limit') || '30', 30, 100);
-      const cached = getCached(dashboardState, 'coPlay');
-      if (cached && cached.days === days) return sendJson(res, cached);
-      try {
+      const ck = `coPlay:${days}:${limit}`;
+      const cached = persistGet(dashboardState, ck);
+      const refresh = () => singleflight(dashboardState, ck, async () => {
         const r = await api.tools.call('get_recent_cooplay', { days, limit });
-        setCached(dashboardState, 'coPlay', r);
-        sendJson(res, r);
+        return persistSet(dashboardState, ck, r);
+      });
+      if (cached && Date.now() - cached.at < CACHE_TTLS.coPlay) {
+        return sendJson(res, cached.data);
+      }
+      if (cached && cached.data) {
+        refresh().catch(() => {});
+        return sendJson(res, cached.data);
+      }
+      try {
+        sendJson(res, await refresh());
       } catch (e) {
         sendJson(res, { days, total: 0, companions: [], error: String(e.message || e) });
       }
@@ -84,12 +94,12 @@ export function registerSocialRoutes(api, dashboardState) {
       if (c) {
         // 过期有旧数据：先返回秒开，后台刷新
         sendJson(res, c.data);
-        api.tools.call('get_user_groups', { userId, withDetails: false }).then((d) => groupsCache.set(userId, { at: Date.now(), data: d })).catch(() => {});
+        api.tools.call('get_user_groups', { userId, withDetails: false }).then((d) => setBoundedMap(groupsCache, userId, { at: Date.now(), data: d }, GROUPS_CACHE_MAX, GROUPS_TTL)).catch(() => {});
         return;
       }
       try {
         const d = await api.tools.call('get_user_groups', { userId, withDetails: false });
-        groupsCache.set(userId, { at: Date.now(), data: d });
+        setBoundedMap(groupsCache, userId, { at: Date.now(), data: d }, GROUPS_CACHE_MAX, GROUPS_TTL);
         sendJson(res, d);
       } catch (e) {
         sendJson(res, { error: String(e.message || e) });
@@ -105,6 +115,12 @@ export function registerSocialRoutes(api, dashboardState) {
       const limit = parseLimit(url.searchParams.get('limit') || 30, 30, 100);
       const offset = Math.max(Number.parseInt(url.searchParams.get('offset') || '0', 10) || 0, 0);
       const types = url.searchParams.get('types') || undefined;
+      // 短 TTL 缓存（30s，仅缓存默认参数查询；不做 stale-while-revalidate 以保证通知新鲜）
+      const isDefaultQuery = limit === 30 && offset === 0 && !types;
+      if (isDefaultQuery) {
+        const hit = getCached(dashboardState, 'notifications');
+        if (hit) return sendJson(res, hit);
+      }
       const [current, history] = await Promise.allSettled([
         api.tools.call('get_notifications', { limit, offset, types }),
         api.consume('dashboard.notificationEvents', { limit: Math.min(limit, 50) }),
@@ -133,11 +149,13 @@ export function registerSocialRoutes(api, dashboardState) {
         };
       };
       const notifications = await Promise.all((currentData.notifications || []).map(enrich));
-      sendJson(res, {
+      const payload = {
         ...currentData,
         notifications,
         history: history.status === 'fulfilled' ? history.value : [],
-      });
+      };
+      if (isDefaultQuery) setCached(dashboardState, 'notifications', payload);
+      sendJson(res, payload);
     },
   });
 
@@ -169,18 +187,41 @@ export function registerSocialRoutes(api, dashboardState) {
     },
   });
 
+  // 30s 软缓存 + 10min 硬过期 SWR，Promise 级 in-flight 去重
+  const NOTIF_COUNT_TTL = 30_000;
+  const NOTIF_COUNT_HARD_TTL = 600_000;
+  let notifCountCache = { at: 0, data: null };
+  let notifRefreshing = null;
+  let lastNotifError = '';
+  const refreshNotifCount = () => {
+    if (notifRefreshing) return notifRefreshing;
+    notifRefreshing = (async () => {
+      try {
+        const r = await api.vrchat.fetch('/auth/user/notifications?n=50');
+        const list = (Array.isArray(r) ? r : []).filter((x) => !x.hidden && !x.seen);
+        notifCountCache = { at: Date.now(), data: { count: list.length } };
+        lastNotifError = '';
+      } catch (e) { lastNotifError = String((e && e.message) || e || 'fetch failed'); }
+      finally { notifRefreshing = null; }
+    })();
+    return notifRefreshing;
+  };
   api.http.registerRoute({
     method: 'GET',
     path: '/api/dashboard/notifications/count',
     handler: async (_req, res) => {
-      // 当前未读通知数（导航徽标；API 调用，轻量）
-      try {
-        const r = await api.vrchat.fetch('/auth/user/notifications?n=50');
-        const list = (Array.isArray(r) ? r : []).filter((x) => !x.hidden && !x.seen);
-        sendJson(res, { count: list.length });
-      } catch (e) {
-        sendJson(res, { count: 0, error: String(e.message || e) });
+      const hit = notifCountCache.data;
+      const age = Date.now() - notifCountCache.at;
+      if (hit && age < NOTIF_COUNT_TTL) return sendJson(res, hit);
+      if (hit && age < NOTIF_COUNT_HARD_TTL) {
+        refreshNotifCount();
+        return sendJson(res, hit);
       }
+      await refreshNotifCount();
+      if (notifCountCache.data && Date.now() - notifCountCache.at < NOTIF_COUNT_HARD_TTL) {
+        return sendJson(res, notifCountCache.data);
+      }
+      sendJson(res, { count: null, error: lastNotifError || '获取未读通知数失败' }, 502);
     },
   });
 

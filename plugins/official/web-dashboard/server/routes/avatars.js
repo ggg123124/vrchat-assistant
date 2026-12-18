@@ -1,14 +1,30 @@
 import { parseLimit, readJsonBody, sendJson } from '../http.js';
-import { getCached, setCached } from '../state.js';
+import { getCached, getStale, setBoundedMap, setCached, singleflight } from '../state.js';
 
 // /auth/user 结果缓存：uid 与当前模型短时间内不变，避免每次冷缓存都串行多 1 个限流请求
 let meCache = { at: 0, data: null };
-const ME_TTL = 30_000;
+let meInflight = null;
+const ME_TTL = 300_000;
+function refreshMe(api) {
+  if (meInflight) return meInflight;
+  meInflight = Promise.resolve()
+    .then(() => api.vrchat.fetch('/auth/user'))
+    .then((me) => {
+      meCache = { at: Date.now(), data: me };
+      return me;
+    })
+    .finally(() => {
+      meInflight = null;
+    });
+  return meInflight;
+}
 export async function loadMe(api, fresh = false) {
   if (!fresh && meCache.data && Date.now() - meCache.at < ME_TTL) return meCache.data;
-  const me = await api.vrchat.fetch('/auth/user');
-  meCache = { at: Date.now(), data: me };
-  return me;
+  if (!fresh && meCache.data) {
+    refreshMe(api).catch(() => {});
+    return meCache.data;
+  }
+  return refreshMe(api);
 }
 
 // 拉取我的模型列表 + 收藏 + 当前使用（内部：auth/user → avatars 串行，favorites 并行）
@@ -58,6 +74,7 @@ async function loadAvatarsPayload(api, limit) {
 // avatar 详情缓存（VRChat API 限流，模型详情少变：30 分钟 + stale-while-revalidate，对齐 VRCX 本地库思路）
 const avatarDetailCache = new Map();
 const AVATAR_DETAIL_TTL = 30 * 60_000;
+const AVATAR_DETAIL_MAX = 300;
 async function loadAvatarDetail(api, avatarId) {
   const avatar = await api.vrchat.fetch(`/avatars/${avatarId}`);
   return {
@@ -82,13 +99,13 @@ export async function loadAvatarName(api, avatarId) {
   if (c && Date.now() - c.at < AVATAR_DETAIL_TTL) return c.data.name || '';
   try {
     const d = await loadAvatarDetail(api, avatarId);
-    avatarDetailCache.set(avatarId, { at: Date.now(), data: d });
+    setBoundedMap(avatarDetailCache, avatarId, { at: Date.now(), data: d }, AVATAR_DETAIL_MAX, AVATAR_DETAIL_TTL);
     return d.name || '';
   } catch {
     // 过期有旧数据：秒回旧名 + 后台刷新
     if (c) {
       loadAvatarDetail(api, avatarId)
-        .then((d) => avatarDetailCache.set(avatarId, { at: Date.now(), data: d }))
+        .then((d) => setBoundedMap(avatarDetailCache, avatarId, { at: Date.now(), data: d }, AVATAR_DETAIL_MAX, AVATAR_DETAIL_TTL))
         .catch(() => {});
       return c.data.name || '';
     }
@@ -103,23 +120,33 @@ export function registerAvatarRoutes(api, dashboardState) {
     handler: async (_req, res) => {
       const cached = getCached(dashboardState, 'moderation');
       if (cached) return sendJson(res, cached);
-      const [blocked, muted] = await Promise.allSettled([
-        api.vrchat.fetch('/auth/user/blocked'),
-        api.vrchat.fetch('/auth/user/muted'),
-      ]);
-      const normalize = (arr) => (Array.isArray(arr) ? arr.map(user => ({
-        userId: user.id,
-        displayName: user.displayName,
-        status: user.status || '',
-        trustLevel: user.trustLevel || '',
-        avatarImageUrl: user.currentAvatarImageUrl || user.currentAvatarThumbnailImageUrl || '',
-      })) : []);
-      const payload = {
-        blocked: blocked.status === 'fulfilled' ? normalize(blocked.value) : null,
-        muted: muted.status === 'fulfilled' ? normalize(muted.value) : null,
-      };
-      setCached(dashboardState, 'moderation', payload);
-      sendJson(res, payload);
+      const refresh = () => singleflight(dashboardState, 'moderation', async () => {
+        const [blocked, muted] = await Promise.allSettled([
+          api.vrchat.fetch('/auth/user/blocked'),
+          api.vrchat.fetch('/auth/user/muted'),
+        ]);
+        const normalize = (arr) => (Array.isArray(arr) ? arr.map(user => ({
+          userId: user.id,
+          displayName: user.displayName,
+          status: user.status || '',
+          trustLevel: user.trustLevel || '',
+          avatarImageUrl: user.currentAvatarImageUrl || user.currentAvatarThumbnailImageUrl || '',
+        })) : []);
+        const payload = {
+          blocked: blocked.status === 'fulfilled' ? normalize(blocked.value) : null,
+          muted: muted.status === 'fulfilled' ? normalize(muted.value) : null,
+        };
+        if (payload.blocked !== null || payload.muted !== null) {
+          setCached(dashboardState, 'moderation', payload);
+        }
+        return payload;
+      });
+      const stale = getStale(dashboardState, 'moderation');
+      if (stale) {
+        refresh().catch(() => {});
+        return sendJson(res, stale);
+      }
+      sendJson(res, await refresh());
     },
   });
 
@@ -161,19 +188,19 @@ export function registerAvatarRoutes(api, dashboardState) {
       // 1) 有效缓存：直接返回
       const cached = getCached(dashboardState, 'avatars');
       if (cached) return sendJson(res, cached);
+      const refresh = () => singleflight(dashboardState, 'avatars', async () => {
+        const payload = await loadAvatarsPayload(api, limit);
+        return setCached(dashboardState, 'avatars', payload);
+      });
       // 2) 过期但有旧数据：先返回旧数据秒开，后台异步刷新（stale-while-revalidate）
-      const stale = dashboardState.avatars && dashboardState.avatars.data;
+      const stale = getStale(dashboardState, 'avatars');
       if (stale) {
-        loadAvatarsPayload(api, limit)
-          .then(payload => setCached(dashboardState, 'avatars', payload))
-          .catch(() => {});
+        refresh().catch(() => {});
         return sendJson(res, stale);
       }
-      // 3) 真正冷缓存：同步拉取
+      // 3) 真正冷缓存：singleflight 拉取
       try {
-        const payload = await loadAvatarsPayload(api, limit);
-        setCached(dashboardState, 'avatars', payload);
-        sendJson(res, payload);
+        sendJson(res, await refresh());
       } catch (e) {
         sendJson(res, { count: 0, avatars: [], favoriteAvatars: [], error: String(e.message || e) });
       }
@@ -193,12 +220,12 @@ export function registerAvatarRoutes(api, dashboardState) {
       if (c) {
         // 过期有旧数据：先返回秒开，后台刷新
         sendJson(res, c.data);
-        loadAvatarDetail(api, avatarId).then((d) => avatarDetailCache.set(avatarId, { at: Date.now(), data: d })).catch(() => {});
+        loadAvatarDetail(api, avatarId).then((d) => setBoundedMap(avatarDetailCache, avatarId, { at: Date.now(), data: d }, AVATAR_DETAIL_MAX, AVATAR_DETAIL_TTL)).catch(() => {});
         return;
       }
       try {
         const d = await loadAvatarDetail(api, avatarId);
-        avatarDetailCache.set(avatarId, { at: Date.now(), data: d });
+        setBoundedMap(avatarDetailCache, avatarId, { at: Date.now(), data: d }, AVATAR_DETAIL_MAX, AVATAR_DETAIL_TTL);
         sendJson(res, d);
       } catch (e) {
         sendJson(res, { error: String(e.message || e) });

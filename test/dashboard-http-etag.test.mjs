@@ -58,12 +58,23 @@ test('内容变了 ⇒ ETag 变、不得 304', () => {
 });
 
 test('gzip 分支（大页面）同样支持 304，且 304 不带 Content-Encoding', () => {
-  const gz = { 'accept-encoding': 'gzip, deflate, br' };
+  const gz = { 'accept-encoding': 'gzip, deflate' };
   const first = call(BIG, gz);
   assert.equal(first.status, 200);
-  assert.equal(first.headers['Content-Encoding'], 'gzip', '前置：大页面走 gzip 分支');
+  assert.equal(first.headers['Content-Encoding'], 'gzip', '前置：仅接受 gzip/deflate 时大页面走 gzip 分支');
   const second = call(BIG, { ...gz, 'if-none-match': tagOf(first) });
   assert.equal(second.status, 304, 'gzip 分支也必须能 304（用户场景就是带 Accept-Encoding 复验）');
+  assert.equal(second.headers['Content-Encoding'], undefined, '304 没有正文，不得声明编码');
+  assert.equal(second.body, undefined);
+});
+
+test('br 分支（Brotli 优先）同样支持 304，且 304 不带 Content-Encoding', () => {
+  const br = { 'accept-encoding': 'gzip, deflate, br' };
+  const first = call(BIG, br);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers['Content-Encoding'], 'br', '前置：客户端支持 br 时优先走 Brotli 分支');
+  const second = call(BIG, { ...br, 'if-none-match': tagOf(first) });
+  assert.equal(second.status, 304, 'br 分支也必须能 304');
   assert.equal(second.headers['Content-Encoding'], undefined, '304 没有正文，不得声明编码');
   assert.equal(second.body, undefined);
 });
