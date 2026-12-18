@@ -32,14 +32,9 @@ const BASELINE = [
   // ② 原 ['src/store.js','return null;','readCache 的 catch…'] 已不存在（readCache 该分支已被重写）⇒ readCache 不再命中，
   //    当前 store.js 唯一命中项是 startDashboard 的 getToken() 兜底 `catch { return false; }`（保守默认：视为没取到令牌，非把失败当结论）⇒ 按实际命中项改写。
   ['src/store.js', 'return false;', 'startDashboard 的 getToken() 兜底：抛错即视为未取到令牌（保守默认，非把失败写成业务结论）'],
-  ['src/components/AvatarDialog.vue', 'data.value = null;', '上方已设 loadError.value'],
-  ['src/views/BoothView.vue', "if (mySeq === seq) { results.value = []; toast('搜索失败：' + (e.message || e), 'error'); }", '新查询清空 + toast 报错'],
-  ['src/views/SearchView.vue', "if (mySeq === seq) { results.value = []; toast('搜索失败：' + (e.message || e), 'error'); }", '新查询清空 + toast 报错'],
-  ['src/views/RecommendView.vue', "if (mySeq === seq) { data.value = null; toast('加载推荐失败：' + (e.message || e), 'error'); }", '新查询清空 + toast 报错'],
-  ['src/views/TrackedView.vue', "if (mySeq === addSeq) { addResults.value = null; toast('搜索失败：' + (e.message || e), 'error'); }", '新查询清空 + toast 报错'],
-  ['src/views/WeeklyReportView.vue', "if (mySeq === seq) { report.value = null; toast('加载周报失败：' + (e.message || e), 'error'); }", '新查询清空 + toast 报错'],
-  ['src/views/PrintsView.vue', "if (tab.value === 'prints') prints.value = [];", '上方已设 error.value = 加载失败'],
-  ['src/views/PrintsView.vue', 'else gallery.value = [];', '同上'],
+  // 2026-11-17 第 116 轮：copyText 的降级路径（execCommand）。catch 里置 ok = false 是**正确语义**：
+  // 复制失败就该返回 false 并 toast 报错，不是把失败写成「已复制」。
+  ['src/store.js', 'ok = false;', 'copyText 降级路径：execCommand 抛错即视为复制失败（返回 false + toast error）'],
   // 2026-10-16（a2 合并上游鉴权门 + 本仓 verifyToken 先验）：探测/校验异常时**保留登录门** ——
   // 语义就是「回到登录页」（本护栏头部第 ② 类例外），不是把失败写成「确实没有数据」✓
   ['src/App.vue', 'loginView.value = true;', '鉴权探测/校验异常 ⇒ 保留登录门（回到登录页是安全默认）；同时已 console.warn 留痕，登录页本身只在提交时才报错'],

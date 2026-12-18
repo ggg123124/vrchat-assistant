@@ -4,18 +4,35 @@ import { computed, ref } from 'vue';
 import { store } from '../store.js';
 import { isWebOnline, locLabel, locLabelFull, statusLabels, specialLocationLabel, parseLoc } from '../utils.js';
 
-export const STATUS_COLORS = { active: '#52c41a', 'join me': '#4287f5', 'ask me': '#fa8c16', busy: '#f5222d', offline: '#596778' };
-export function statusColor(s) { return STATUS_COLORS[s] || '#596778'; }
+// 2026-11-17 第 250 轮：状态色改为 CSS 变量（与第 211 轮的信任等级色同样处理）。
+// 原实现硬编码 5 个色值 —— 它们是业务语义色，应该在 style.css 里定义，
+// 这样深色主题能各取所需（当前硬编码值在白底上 contrast 只有 2-3:1）。
+export const STATUS_COLORS = {
+  active: 'var(--status-active)',
+  'join me': 'var(--status-joinme)',
+  'ask me': 'var(--status-askme)',
+  busy: 'var(--status-busy)',
+  offline: 'var(--status-offline)',
+};
+export function statusColor(s) { return STATUS_COLORS[s] || 'var(--status-offline)'; }
 // 状态点：离线=空心描边 / 在线（含网页在线）=实际在线状态色（用户定稿）
 export function friendDotStyle(f) {
-  if (!f.isOnline) return { background: 'transparent', border: '1px solid #4a4f5a' };
-  const c = STATUS_COLORS[f.status] || '#2bcf5c';
+  // 2026-11-17 第 250 轮：原写法硬编码 #4a4f5a（冷灰蓝）—— 全站唯一一处业务代码里的硬编码颜色，
+  // 且与项目 --text-dim（#61616b，中性灰）不一致。改为走令牌。
+  if (!f.isOnline) return { background: 'transparent', border: '1px solid var(--text-dim)' };
+  const c = STATUS_COLORS[f.status] || 'var(--status-active)';
   return { background: c, border: '1px solid ' + c };
 }
 
 export function useFriendGroups() {
-  // 分组折叠（默认展开，点分组头折叠）
-  const collapsed = ref(new Set());
+  // 分组折叠（点分组头切换）。2026-11-17 第 98 轮：
+  // **离线组默认折叠** —— 实测有 41 个离线好友，展开时占 3-4 屏，
+  // 每次刷新都要手动折一次。折叠状态本身不做持久化（那是临时浏览状态，不是配置），
+  // 但把「离线默认收起」做成初始值，既省掉重复操作，也不会让用户找不到离线的人。
+  //
+  // 判断依据：主题/搜索历史这类**配置**要持久化；折叠这类**当前视图状态**不持久化，
+  // 但可以选一个更聪明的初始值。
+  const collapsed = ref(new Set(['offline']));
   function toggleGroup(key) {
     const s = new Set(collapsed.value);
     if (s.has(key)) s.delete(key); else s.add(key);
@@ -50,17 +67,17 @@ export function useFriendGroups() {
   }
 
   // 实例键（location 里 `worldId:` 之后整段，含 ~region/~hidden 等修饰）——判断「是否同一房间」
-  // 实例键（房间号 + 修饰段）—— 判断「是否同一房间」。
-  // 2026-11-17（复审 EMeowAGENT 💡）：改用 parseLoc 而不是「第一个冒号之后整段」。
+  // 实例键（房间号 + 修饰段）——判断「是否同一房间」。
+  // 2026-11-17（复审 EMeow 💡1）：改用 parseLoc 而不是「第一个冒号之后整段」。
   // 原实现把 traveling:wrld_abc:1 的房间键算成 'wrld_abc:1'，而 locLabelFull 已按 '1' 渲染 ⇒
-  // 同组内「传送中的同一实例」与「已到达的同一实例」被算成两间房，误显示「（N 房间）」。
+  // 同组内「传送中的同一实例」与「已到达的同一实例」会被算成两个房间，误显示「（N 房间）」。
   function instanceKeyOf(f) {
-    const raw = String((f && f.location) || '');
-    const p = parseLoc(raw);
+    const p = parseLoc((f && f.location) || '');
     if (!p || !p.instanceId) return '';
     // 保留修饰段（~region/~hidden 等）：同号不同 region 是不同实例，不能合并
-    const i = raw.indexOf(':');
-    const rest = i > 0 ? raw.slice(i + 1) : '';
+    const loc = String((f && f.location) || '');
+    const i = loc.indexOf(':');
+    const rest = i > 0 ? loc.slice(i + 1) : '';
     const tilde = rest.indexOf('~');
     return p.instanceId + (tilde >= 0 ? rest.slice(tilde) : '');
   }
@@ -105,11 +122,12 @@ export function useFriendGroups() {
       let fallback;
       if (wid === 'private') fallback = '私密实例';
       else if (isRealWorld) fallback = wid;
-      //   ⑤ wid 是 offline / offline:offline → 「位置未知」，**不能**走 specialLocationLabel（'离线'）。
-      //      落进这个桶的人 isOnline=true、platform 是游戏客户端、只是位置字段丢了（刚登录/在菜单），
-      //      行文案会写「在线」而组标题写「离线」= 自相矛盾（复审 EMeowAGENT ⚠️2 独立探针复现）。
-      //      'offline:offline' 更糟：会落进 else 分支变成「位置未知」，但若无此判断则会与真网页组并列。
-      else if (wid === 'offline' || wid === 'offline:offline') fallback = '位置未知';
+      else if (wid === 'offline' || wid === 'offline:offline') {
+        // ⚠️ 不能给「离线」：落进这个桶的人 `isOnline === true`、platform 是游戏客户端、
+        // 只是 location/worldId 字段丢了（刚登录未进世界 / 菜单里）—— 行文案会写「在线」，
+        // 组标题写「离线」就是自相矛盾（复审 EMeowAGENT ⚠️2 实测）。与 none 桶同口径。
+        fallback = '位置未知';
+      }
       else if (wid && wid !== 'none') fallback = specialLocationLabel(wid) || '位置未知';
       else fallback = '位置未知';
       // 房间维度（2026-09-15）：同一世界的不同实例此前会被当成一个组、组标题只有世界名，
@@ -121,28 +139,31 @@ export function useFriendGroups() {
       // 取源也解耦（复审 EMeowAGENT 💡1）：**优先组内 location 是真实实例串的人**，
       // 原实现取 namedOne 或 l[0]，若那个人 location 是过期 offline，realLoc 仍为空、
       // 即使别人带完整实例串 —— 与「名字查不到 ≠ 位置拿不到」的初衷不符。
-      // 判据改用 parseLoc（复审 nixi 💡）：原先用 loc.startsWith('wrld_')，
-      // 漏掉 traveling:wrld_abc:1 这类「传送中但有目的地」的形态 —— 组头 chip 不显示，
-      // 而成员卡片上的 roomLabelOf() 却能渲染「公开 · 1」，两处口径不一致。
-      // parseLoc 已剥 traveling: 前缀，instanceId 非空即表示「这是个能打开的真实房间」。
+      // 2026-11-17 第 68 轮（同步 PR #319 第 5 轮复审 💡）：判据从 `startsWith('wrld_')` 改为
+      // `parseLoc(loc).instanceId` 非空。原判据有两个盲点（都已实测复现）：
+      //   ① `traveling:wrld_abc:1` 不以 wrld_ 开头 ⇒ 被跳过，即使它是唯一的真实实例串；
+      //   ② 裸 `wrld_abc`（无实例段）会**先命中**并返回 locLabelFull('wrld_abc') = ''
+      //      ⇒ 组头空标签，而后面明明有人带完整实例串。
       const locSource = l.find((f) => {
         const p = parseLoc(String(f.location || ''));
         return !!(p && p.instanceId);
       }) || namedOne || l[0];
       const realLoc = isRealWorld && locSource && locSource.location ? locLabelFull(locSource.location) : '';
+      // 2026-11-17 第 68 轮：把「loc 标签的来源 location 串」一并带出。
+      // 视图层此前用 g.list[0].location 作点击目标 —— 那是**组内第一个人**，
+      // 与 loc 的来源（locSource，可能不是同一个人）不同源 ⇒ 点开的房间与看到的不是同一间。
+      // 例：第一个人 location='offline'（过期），locSource 选中第三人的完整实例串。
+      const locFrom = isRealWorld && locSource && locSource.location ? String(locSource.location) : '';
       return {
         label: namedOne ? namedOne.worldName : fallback,
         list: l,
         worldId: wid,
         loc: realLoc,
+        locFrom,
         roomCount: roomKeys.size,
         mixedRooms: roomKeys.size > 1,
         // 供组头提示「世界名待补」——真实世界但没人知道名字（视图已接入，见 RightBar）
         nameUnavailable: !namedOne && isRealWorld,
-        // chip 点击目标必须与 loc 显示同源（复审 nixi 💡1）：
-        // g.loc 已按 locSource 取源，但原先 chip 点的是 g.list[0].location ⇒
-        // 组内第一人 location 是过期 offline 时，「显示 JP·45176」却「点开 offline」。
-        locFrom: (locSource && locSource.location) || '',
       };
     });
     if (web.length) gs.push({ label: '网页端在线', list: web });

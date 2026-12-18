@@ -1,19 +1,24 @@
 <script setup>
-// 信用等级徽章（VRCX 风格）：描边徽章 + 盾牌图标，文字/边框用等级色，无底色填充
-// 已核对 VRCX-Luo UserSummaryHeader Badge(variant=outline) + x-tag-{rank} 颜色注入
+// Trust rank pill: outlined badge with a shield icon and the rank name.
+// The rank is always spelled out as text, so color is never the only signal.
 import { computed } from 'vue';
 import { trustColor, trustName } from '../utils.js';
 
 const props = defineProps({
-  level: { type: String, default: '' },   // tag 原文或旧推断值均可
+  level: { type: String, default: '' },
 });
 const name = computed(() => trustName(props.level));
 const color = computed(() => trustColor(props.level));
 </script>
 
 <template>
-  <span v-if="name" class="trust-badge" :style="{ color, borderColor: color }">
-    <i class="pi pi-shield"></i>{{ name }}
+  <span
+    v-if="name"
+    class="trust-badge"
+    :style="{ color, borderColor: color }"
+    :title="'信任等级: ' + name"
+  >
+    <i class="pi pi-shield" aria-hidden="true"></i>{{ name }}
   </span>
 </template>
 
@@ -25,6 +30,7 @@ const color = computed(() => trustColor(props.level));
   border: 1px solid;
   border-radius: 999px;
   padding: 0 8px;
+  background: transparent;
   line-height: 18px;
   font-size: 11px;
   font-weight: 600;

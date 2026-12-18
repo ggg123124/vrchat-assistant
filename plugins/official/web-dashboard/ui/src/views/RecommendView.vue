@@ -3,32 +3,50 @@ import { ref, onMounted, computed } from 'vue';
 import { get, post } from '../api.js';
 import { openWorld } from '../store.js';
 import { toast } from '../toast.js';
+import UiPageHeader from '../components/ui/UiPageHeader.vue';
+import UiButton from '../components/ui/UiButton.vue';
+import UiSegmented from '../components/ui/UiSegmented.vue';
+import UiSearchInput from '../components/ui/UiSearchInput.vue';
+import UiBadge from '../components/ui/UiBadge.vue';
+import UiStatePanel from '../components/ui/UiStatePanel.vue';
 
-// 世界推荐（多源融合 recommend_worlds：local × PlanetVRC × 用户反馈，可解释 reasons）
+// AI Agent note: multi-source world recommendations (local x PlanetVRC x user feedback) with
+// explainable reasons. Feedback (rate / visited) feeds back into the recommendation engine.
 const theme = ref('default');
 const data = ref(null);
 const loading = ref(false);
+const loadErr = ref('');
+const q = ref('');
+const ratedMap = ref({});
+const visitedMap = ref({});
 
-const THEMES = [
-  { v: 'default', l: '综合' },
-  { v: 'sleep', l: '睡觉' },
-  { v: 'chat', l: '聊天' },
-  { v: 'onsen', l: '温泉' },
-  { v: 'game', l: '游戏' },
+const THEME_OPTIONS = [
+  { value: 'default', label: '综合' },
+  { value: 'sleep', label: '助眠' },
+  { value: 'chat', label: '聊天' },
+  { value: 'onsen', label: '温泉' },
+  { value: 'game', label: '游戏' },
 ];
 
-// seq 防竞态：加载中切换主题立即发新请求，过期响应丢弃（修复审查#5：旧 if(loading) return 会把切换丢弃）
+// AI Agent note: seq guard. A theme switch while loading issues a new request at once and the
+// stale response is dropped (an early-return on loading would swallow the switch).
 let seq = 0;
 async function load() {
   const mySeq = ++seq;
   loading.value = true;
   try {
+    loadErr.value = '';
     const r = await get(`/api/dashboard/recommend-worlds?theme=${theme.value}`, 40000);
     if (mySeq !== seq) return;
     if (r && r.error) throw new Error(r.error);
     data.value = r;
   } catch (e) {
-    if (mySeq === seq) { data.value = null; toast('加载推荐失败：' + (e.message || e), 'error'); }
+    // AI Agent note: keep the previously loaded data; only surface a persistent error state.
+    // Clearing data would turn a failed request into "no recommendations yet".
+    if (mySeq === seq) {
+      loadErr.value = String((e && e.message) || e);
+      toast('加载推荐失败：' + loadErr.value, 'error');
+    }
   } finally {
     if (mySeq === seq) loading.value = false;
   }
@@ -40,7 +58,17 @@ function setTheme(t) {
   load();
 }
 
-const recs = computed(() => (data.value && data.value.recommended) || []);
+const recs = computed(() => (data.value && Array.isArray(data.value.recommended) ? data.value.recommended : []).filter((w) => w && typeof w === 'object'));
+const filtered = computed(() => {
+  const query = q.value.trim().toLowerCase();
+  if (!query) return recs.value;
+  return recs.value.filter((w) =>
+    (w.name || '').toLowerCase().includes(query) ||
+    (w.authorName || '').toLowerCase().includes(query) ||
+    (w.worldId || '').toLowerCase().includes(query) ||
+    tagList(w).some((t) => t.toLowerCase().includes(query)));
+});
+
 const fmtHeat = (h) => {
   if (!h) return '';
   const parts = [];
@@ -50,8 +78,14 @@ const fmtHeat = (h) => {
   return parts.join(' · ');
 };
 const reasonLabel = (r) => (typeof r === 'string' ? r : (r && r.label) || JSON.stringify(r).slice(0, 60));
+function tagList(w) {
+  const t = w && w.tags;
+  if (!Array.isArray(t)) return [];
+  return t.filter((x) => typeof x === 'string' && x).slice(0, 4);
+}
+const isVisited = (w) => Boolean(w.visited || visitedMap.value[w.worldId]);
 
-// 反馈闭环：评分（👍/👎/清除）+ 标记已逛——喂给推荐引擎（rate_world / mark_world_visited）
+// AI Agent note: feedback loop. rating 1 = interested, -1 = not interested; visited lowers later weight.
 const acting = ref('');
 async function rate(w, rating) {
   if (!w.worldId || acting.value) return;
@@ -59,8 +93,8 @@ async function rate(w, rating) {
   try {
     const r = await post('/api/dashboard/world/rate', { worldId: w.worldId, rating });
     if (r && r.error) throw new Error(r.error);
-    toast(rating === 1 ? '已标记为喜欢 👍（影响后续推荐）' : rating === -1 ? '已标记为不喜欢 👎' : '已清除评分', 'success');
-    // 5 分钟后缓存过期，下次加载反映新评分
+    ratedMap.value = { ...ratedMap.value, [w.worldId]: rating };
+    toast(rating === 1 ? '已标记为感兴趣（影响后续推荐）' : rating === -1 ? '已标记为不感兴趣' : '已清除评分', 'success');
   } catch (e) {
     toast('评分失败：' + (e.message || e), 'error');
   } finally {
@@ -73,7 +107,8 @@ async function markVisited(w) {
   try {
     const r = await post('/api/dashboard/world/visited', { worldId: w.worldId });
     if (r && r.error) throw new Error(r.error);
-    toast('已标记为逛过（后续推荐将减少此类）', 'success');
+    visitedMap.value = { ...visitedMap.value, [w.worldId]: true };
+    toast('已标记为去过（后续推荐将减少此类）', 'success');
   } catch (e) {
     toast('标记失败：' + (e.message || e), 'error');
   } finally {
@@ -81,81 +116,216 @@ async function markVisited(w) {
   }
 }
 
+function hideImg(e) {
+  if (e && e.target) e.target.style.display = 'none';
+}
+
 onMounted(load);
 </script>
 
 <template>
-  <div class="rc">
-    <div class="rc-head">
-      <h2><i class="pi pi-compass"></i> 世界推荐</h2>
-      <span class="rc-count">多源融合（本地 × PlanetVRC × 你的反馈）· 按主题筛选</span>
-      <Button size="small" text icon="pi pi-refresh" title="刷新" @click="load" aria-label="刷新" />
-    </div>
-
-    <div class="rc-chips" role="group" aria-label="推荐主题">
-      <button v-for="t in THEMES" :key="t.v" class="chip" :class="{ active: theme === t.v }" @click="setTheme(t.v)">{{ t.l }}</button>
-    <div class="rc-legend" title="综合评分 = 收藏×2 + 在线人数×10 + Planet热度 + 主题加分 + 新图加分 + 作者偏好">分数 = 收藏×2 + 在线×10 + Planet热度 + 主题/新图/作者加分</div>
-    </div>
-
-    <div v-if="loading && !data" class="loading-mini"><ProgressSpinner style="width:28px;height:28px" strokeWidth="4" /></div>
-    <div v-else-if="!recs.length" class="empty" style="padding:24px">
-      {{ data && data.error ? '推荐失败：' + data.error : '暂无推荐（可先 rate_world / mark_world_visited 积累反馈，或稍后重试）' }}
-    </div>
-    <div v-else class="rc-list">
-      <button v-for="w in recs" :key="w.worldId || w.name" class="rc-card" :disabled="!w.canOpen" @click="w.canOpen && openWorld(w.worldId)">
-        <img v-if="w.imageUrl" class="rc-cover" :src="w.imageUrl" :alt="w.name" loading="lazy" />
-        <div v-else class="rc-cover rc-nocover"><i class="pi pi-globe"></i></div>
-        <div class="rc-body">
-          <b class="rc-name">{{ w.name || w.worldId || '未知世界' }}</b>
-          <small class="rc-author">{{ w.authorName || '作者未知' }}{{ w.capacity ? ' · 容量 ' + w.capacity : '' }}</small>
-          <small v-if="fmtHeat(w.heat)" class="rc-heat">{{ fmtHeat(w.heat) }}</small>
-          <div v-if="w.reasons && w.reasons.length" class="rc-reasons">
-            <span v-for="(r, i) in w.reasons.slice(0, 3)" :key="i" class="rc-reason">{{ reasonLabel(r) }}</span>
-          </div>
-          <div class="rc-actions" @click.stop>
-            <Button size="small" text icon="pi pi-thumbs-up" :loading="acting === w.worldId + ':1'" :title="'喜欢（影响后续推荐）'" :aria-label="'喜欢 ' + w.name" @click="rate(w, 1)" />
-            <Button size="small" text icon="pi pi-thumbs-down" :loading="acting === w.worldId + ':-1'" :title="'不喜欢'" :aria-label="'不喜欢 ' + w.name" @click="rate(w, -1)" />
-            <Button size="small" text icon="pi pi-check" :loading="acting === w.worldId + ':v'" :title="'标记已逛（后续减少推荐）'" :aria-label="'标记已逛 ' + w.name" @click="markVisited(w)" />
-          </div>
-          <span class="rc-score" :title="'综合评分 ' + (w.score != null ? w.score.toFixed(1) : '—')">{{ w.score != null ? w.score.toFixed(1) : '' }}</span>
-          <span v-if="w.visited" class="rc-visited" title="已标记为逛过"><i class="pi pi-check-circle"></i> 已逛</span>
+  <div class="ui-page rc" data-view-ready="recommend">
+    <UiPageHeader
+      title="推荐世界"
+      icon="pi-compass"
+      :badge="filtered.length"
+      subtitle="融合好友常去、社交同玩与社区热度的个性化世界推荐"
+    >
+      <template #actions>
+        <UiButton icon="pi-refresh" :loading="loading" title="刷新" aria-label="刷新" @click="load">刷新</UiButton>
+      </template>
+      <template #toolbar>
+        <div class="ui-toolbar-row">
+          <UiSegmented
+            class="rc-theme"
+            :model-value="theme"
+            :options="THEME_OPTIONS"
+            aria-label="推荐主题"
+            @update:model-value="setTheme"
+          />
+          <UiSearchInput
+            v-model="q"
+            class="rc-search"
+            placeholder="搜索世界 / 作者 / 标签…"
+            aria-label="搜索推荐世界"
+          />
         </div>
-      </button>
-    </div>
+      </template>
+    </UiPageHeader>
+
+    <p class="rc-legend" title="综合评分 = 收藏x2 + 在线人数x10 + Planet热度 + 主题加分 + 新图加分 + 作者偏好">
+      <i class="pi pi-info-circle" aria-hidden="true"></i>
+      <span>分数 = 收藏x2 + 在线x10 + Planet 热度 + 主题 / 新图 / 作者加分</span>
+    </p>
+
+    <UiStatePanel v-if="loading && !data" state="loading" title="正在生成推荐..." />
+    <UiStatePanel
+      v-else-if="loadErr && !recs.length"
+      role="alert"
+      state="error"
+      title="加载推荐失败"
+      :description="loadErr"
+      @retry="load"
+    />
+    <template v-else>
+      <UiStatePanel
+        v-if="loadErr"
+        role="alert"
+        compact
+        state="error"
+        title="刷新失败，仍显示上次结果"
+        :description="loadErr"
+        @retry="load"
+      />
+      <UiStatePanel
+        v-if="!filtered.length"
+        state="empty"
+        icon="pi-compass"
+        :title="q ? '无匹配的推荐世界' : '暂无推荐'"
+        :description="q ? '换个关键词再试试。' : (data && data.error ? '推荐失败：' + data.error + '（可稍后重试）' : '先给几个世界点「感兴趣」或「标记已去过」，推荐会随反馈变准；也可以稍后重试。')"
+      />
+      <div v-else class="ui-grid-cards rc-list">
+        <article
+          v-for="w in filtered"
+          :key="w.worldId || w.name"
+          v-clickable="() => w.canOpen && openWorld(w.worldId)"
+          class="ui-card ui-card-interactive rc-card"
+          :class="{ 'rc-disabled': !w.canOpen }"
+        >
+          <img
+            v-if="w.imageUrl"
+            class="rc-cover"
+            :src="w.imageUrl"
+            :alt="w.name || '世界封面'"
+            loading="lazy"
+            @error="hideImg"
+          />
+          <div v-else class="rc-cover rc-nocover" aria-hidden="true"><i class="pi pi-globe"></i></div>
+          <div class="rc-body">
+            <div class="rc-top">
+              <b class="rc-name" :title="w.name || w.worldId || '未知世界'">{{ w.name || w.worldId || '未知世界' }}</b>
+              <UiBadge v-if="w.score != null" tone="accent" mono :title="'综合评分 ' + Number(w.score).toFixed(1)">{{ Number(w.score).toFixed(1) }}</UiBadge>
+            </div>
+            <small class="rc-author">{{ w.authorName || '作者未知' }}{{ w.capacity ? ' · 容量 ' + w.capacity : '' }}</small>
+            <small v-if="fmtHeat(w.heat)" class="rc-heat t-num">{{ fmtHeat(w.heat) }}</small>
+            <div v-if="(w.reasons && w.reasons.length) || w.source" class="rc-reasons">
+              <UiBadge v-if="w.source" tone="info" icon="pi-database">{{ w.source }}</UiBadge>
+              <UiBadge v-for="(r, i) in (w.reasons || []).slice(0, 3)" :key="i" tone="accent">{{ reasonLabel(r) }}</UiBadge>
+            </div>
+            <div v-if="tagList(w).length" class="rc-tags">
+              <UiBadge v-for="t in tagList(w)" :key="t" tone="neutral">{{ t }}</UiBadge>
+            </div>
+            <div class="rc-foot" @click.stop>
+              <UiButton
+                size="xs"
+                variant="outline"
+                icon="pi-thumbs-up"
+                :active="ratedMap[w.worldId] === 1"
+                :loading="acting === w.worldId + ':1'"
+                :title="'感兴趣（影响后续推荐）'"
+                :aria-label="'感兴趣 ' + (w.name || w.worldId)"
+                @click="rate(w, 1)"
+              >感兴趣</UiButton>
+              <UiButton
+                size="xs"
+                variant="outline"
+                icon="pi-thumbs-down"
+                :active="ratedMap[w.worldId] === -1"
+                :loading="acting === w.worldId + ':-1'"
+                :title="'不感兴趣'"
+                :aria-label="'不感兴趣 ' + (w.name || w.worldId)"
+                @click="rate(w, -1)"
+              >不感兴趣</UiButton>
+              <UiButton
+                size="xs"
+                variant="outline"
+                icon="pi-check"
+                :active="isVisited(w)"
+                :loading="acting === w.worldId + ':v'"
+                :title="'标记已去过（后续减少推荐）'"
+                :aria-label="'标记已去过 ' + (w.name || w.worldId)"
+                @click="markVisited(w)"
+              >标记已去过</UiButton>
+              <UiBadge v-if="isVisited(w)" tone="success" icon="pi-check-circle" title="已标记为去过">已去过</UiBadge>
+            </div>
+          </div>
+        </article>
+      </div>
+    </template>
   </div>
 </template>
 
 <style scoped>
-.rc { padding: 4px; }
-.rc-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.rc-count { font-size: 11px; color: var(--text-dim); flex: 1; }
-.rc-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
-
-
-
-
-.rc-list { display: flex; flex-direction: column; gap: 8px; }
-.rc-card { display: flex; gap: 12px; padding: 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border-soft); cursor: pointer; text-align: left; width: 100%; color: inherit; font-family: inherit; transition: border-color 0.12s; position: relative; }
-.rc-card:hover:not(:disabled) { border-color: var(--accent); }
-.rc-card:disabled { opacity: 0.6; cursor: default; }
-.rc-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.rc-cover { width: 120px; height: 68px; object-fit: cover; border-radius: 6px; flex: none; background: var(--surface-2); }
-.rc-nocover { display: flex; align-items: center; justify-content: center; color: var(--text-dim); font-size: 22px; }
-.rc-body { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
-.rc-name { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 40px; }
-.rc-author, .rc-heat { font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.rc-reasons { display: flex; flex-wrap: wrap; gap: 4px; }
-.rc-reason { font-size: 10px; color: var(--text-dim); background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 999px; padding: 1px 8px; }
-.rc-legend { font-size: 10px; color: var(--text-dim); margin-bottom: 10px; opacity: 0.85; }
-.rc-actions { display: flex; gap: 2px; margin-top: 2px; }
-.rc-actions .p-button { padding: 2px 6px; font-size: 11px; }
-.rc-visited { position: absolute; bottom: 8px; right: 12px; font-size: 10px; color: var(--ok); display: inline-flex; align-items: center; gap: 3px; }
-.rc-score { position: absolute; top: 10px; right: 12px; font-size: 15px; font-weight: 700; color: var(--accent); font-family: var(--font-mono, monospace); }
-
+.rc { min-width: 0; }
+.rc-theme { flex: none; }
+.rc-search { flex: 1 1 200px; max-width: 320px; margin-left: auto; }
+.rc-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.rc-legend i { font-size: 11px; color: var(--accent); flex: none; }
+.rc-list { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+.rc-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  overflow: hidden;
+  text-align: left;
+}
+.rc-card.rc-disabled { opacity: 0.6; cursor: default; }
+.rc-cover {
+  display: block;
+  width: 100%;
+  height: 120px;
+  object-fit: cover;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  flex: none;
+}
+.rc-nocover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  font-size: 24px;
+}
+.rc-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; padding: 0 2px 2px; }
+.rc-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rc-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc-author,
+.rc-heat {
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rc-reasons,
+.rc-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.rc-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-soft);
+}
 
 @media (max-width: 899px) {
-  .rc-cover { width: 84px; height: 56px; }
-  /* C1 触控目标：卡片喜欢/不喜欢/已逛按钮加大（20px→32px） */
-  .rc-actions .p-button { min-width: 32px; min-height: 32px; }
+  .rc-search { max-width: none; margin-left: 0; flex-basis: 100%; }
+  .rc-list { grid-template-columns: 1fr; }
 }
 </style>

@@ -1,43 +1,133 @@
 <script setup>
+// PlayersView: realtime snapshot of the current VRChat instance (server only exposes friends in the room).
 import { ref, onMounted, onUnmounted, computed } from 'vue';
 import { get } from '../api.js';
-import { locLabel, platformLabel, platformIcon, trustColor, statusLabels } from '../utils.js';
-import { openUser, openWorld, copyText } from '../store.js';
+import { locLabelFull, platformLabel, platformIcon, statusLabels, reltime, dateTime } from '../utils.js';
+import { store, openUser, openWorld, openInstance, copyText } from '../store.js';
+import { toast } from '../toast.js';
+import UiPageHeader from '../components/ui/UiPageHeader.vue';
+import UiButton from '../components/ui/UiButton.vue';
+import UiSearchInput from '../components/ui/UiSearchInput.vue';
+import UiChipGroup from '../components/ui/UiChipGroup.vue';
+import UiAvatar from '../components/ui/UiAvatar.vue';
+import UiBadge from '../components/ui/UiBadge.vue';
+import UiStatePanel from '../components/ui/UiStatePanel.vue';
+import TrustBadge from '../components/TrustBadge.vue';
 
 const statusText = (s) => statusLabels[s] || '';
 
-// 房间玩家列表（VRCX PlayerList）：当前所在实例 + 同房在线好友。
-// 诚实限制：VRChat API 不暴露非好友玩家（VRCX 靠 Photon 抓包），服务器端仅好友可见。
 const data = ref(null);
 const loading = ref(false);
+// Load failure must stay distinct from "genuinely not in an instance".
+const loadErr = ref('');
+const q = ref('');
+const scope = ref('all');
 
 async function load() {
   if (loading.value) return;
   loading.value = true;
+  loadErr.value = '';
   try {
     data.value = await get('/api/dashboard/player-list');
   } catch (e) {
-    data.value = { inInstance: false, error: String(e.message || e) };
+    // Keep previous snapshot; only record the reason.
+    loadErr.value = String((e && e.message) || e);
   } finally {
     loading.value = false;
   }
 }
 
+const inInstance = computed(() => !!(data.value && data.value.inInstance));
 const players = computed(() => (data.value && Array.isArray(data.value.players) ? data.value.players : []));
-const trustDot = (t) => {
-  const c = trustColor(t);
-  return c ? { style: { background: c } } : {};
-};
+const world = computed(() => (data.value && data.value.world) || {});
 
-// 30 秒自动刷新（对齐文案；卸载时清理）
-let timer = null;
+const friendIds = computed(() => new Set(((store && store.friends) || []).map((f) => f.userId)));
+function isFriendPlayer(p) {
+  if (p.isFriend !== undefined && p.isFriend !== null) return !!p.isFriend;
+  // Server list is friends-only; fall back to "friend" when the roster is not loaded yet.
+  return friendIds.value.size ? friendIds.value.has(p.userId) : true;
+}
+
+const friendCount = computed(() => players.value.filter(isFriendPlayer).length);
+const guestCount = computed(() => players.value.length - friendCount.value);
+
+const scopeOptions = computed(() => [
+  { label: '全部', value: 'all', count: players.value.length },
+  { label: '好友', value: 'friend', count: friendCount.value },
+  { label: '访客', value: 'guest', count: guestCount.value },
+]);
+
+const filteredPlayers = computed(() => {
+  const kw = q.value.trim().toLowerCase();
+  return players.value.filter((p) => {
+    if (scope.value === 'friend' && !isFriendPlayer(p)) return false;
+    if (scope.value === 'guest' && isFriendPlayer(p)) return false;
+    if (!kw) return true;
+    const name = String(p.displayName || '').toLowerCase();
+    const desc = String(p.statusDescription || '').toLowerCase();
+    const uid = String(p.userId || '').toLowerCase();
+    return name.includes(kw) || desc.includes(kw) || uid.includes(kw);
+  });
+});
+
+const worldTitle = computed(() => world.value.name || world.value.worldId || '未知世界');
+
+const platformText = computed(() => {
+  const pl = data.value && data.value.instance && data.value.instance.platforms;
+  if (Array.isArray(pl)) return pl.map((x) => platformLabel(x) || x).join(' / ');
+  if (pl && typeof pl === 'object') {
+    return Object.entries(pl).filter(([, n]) => n > 0).map(([k, n]) => `${platformLabel(k) || k} ${n}`).join(' / ');
+  }
+  return '';
+});
+
+const capacity = computed(() => (data.value && data.value.instance && data.value.instance.capacity) || 0);
+const totalUsers = computed(() => (data.value && data.value.instance && data.value.instance.nUsers) || 0);
+
+const occupancyText = computed(() => {
+  const total = totalUsers.value || players.value.length;
+  return `好友 ${friendCount.value} / 在房 ${total}${capacity.value ? ' / 容量 ' + capacity.value : ''}`;
+});
+
+function fmtDuration(from) {
+  if (!from) return '';
+  const ms = Date.now() - new Date(from).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return '';
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return '不足 1 分钟';
+  if (m < 60) return m + ' 分钟';
+  return Math.floor(m / 60) + ' 小时' + (m % 60 ? ' ' + (m % 60) + ' 分' : '');
+}
+
+const stayText = computed(() => {
+  const t = data.value && (data.value.joinedAt || data.value.since);
+  return fmtDuration(t);
+});
+
+function joinedOf(p) { return p.joinedAt || p.joinTime || p.since || ''; }
+
+function roomLink() {
+  const loc = (data.value && data.value.location) || '';
+  const i = loc.indexOf(':');
+  if (i < 0 || !loc.startsWith('wrld_')) return '';
+  return 'https://vrchat.com/home/launch?worldId=' + encodeURIComponent(loc.slice(0, i))
+    + '&instanceId=' + encodeURIComponent(loc.slice(i + 1));
+}
+
+function copyRoomLink() {
+  const link = roomLink();
+  if (!link) { toast('当前没有可复制的房间链接', 'warn'); return; }
+  copyText(link, '房间链接已复制');
+}
+
 function copyPlayerLink(p) {
   const uid = p.userId;
   if (!String(uid).startsWith('usr_')) { toast('无用户 ID', 'warn'); return; }
-  copyText('https://vrchat.com/home/user/' + uid);
-  toast('玩家链接已复制', 'success');
+  copyText('https://vrchat.com/home/user/' + uid, '玩家链接已复制');
 }
 
+// 30 second auto refresh (cleared on unmount).
+let timer = null;
 onMounted(() => {
   load();
   timer = setInterval(load, 30000);
@@ -46,78 +136,210 @@ onUnmounted(() => { if (timer) clearInterval(timer); });
 </script>
 
 <template>
-  <div class="pl">
-    <div class="pl-head">
-      <h2><i class="pi pi-id-card"></i> 房间玩家</h2>
-      <span class="pl-count">当前实例同房好友 · 30 秒自动刷新</span>
-      <Button size="small" text icon="pi pi-refresh" title="刷新" @click="load" aria-label="刷新" />
-    </div>
-
-    <div v-if="data === null" class="loading-mini"><ProgressSpinner style="width:28px;height:28px" strokeWidth="4" /></div>
-
-    <template v-else-if="data && data.inInstance">
-      <button type="button" class="pl-world" @click="openWorld(data.world && data.world.worldId)">
-        <img v-if="data.world && data.world.imageUrl" class="pl-cover" :src="data.world.imageUrl" :alt="data.world.name" @error="(e) => { e.target.style.display = 'none'; }" />
-        <div class="pl-winfo">
-          <b class="pl-wname">{{ (data.world && data.world.name) || (data.world && data.world.worldId) || '未知世界' }}</b>
-          <small class="pl-wsub">
-            {{ locLabel(data.location) }} · {{ data.instance && data.instance.capacity ? '容量 ' + data.instance.capacity : '' }}
-            <template v-if="data.instance && data.instance.platforms && data.instance.platforms.length"> · 平台 {{ data.instance.platforms.join('/') }}</template>
-          </small>
-          <small class="pl-wsub">同房好友 {{ players.length }} 人</small>
+  <div class="ui-page players-view" data-view-ready="players">
+    <UiPageHeader
+      title="当前房间玩家"
+      icon="pi-compass"
+      :badge="inInstance ? players.length : null"
+      subtitle="当前所在 VRChat 实例的实时同房玩家快照"
+      :loading="loading"
+    >
+      <template #actions>
+        <UiButton icon="pi-link" :disabled="!inInstance" @click="copyRoomLink">复制房间链接</UiButton>
+        <UiButton
+          icon="pi-info-circle"
+          :disabled="!inInstance"
+          @click="openInstance(data.location)"
+        >房间详情</UiButton>
+        <UiButton icon="pi-refresh" :loading="loading" @click="load">刷新</UiButton>
+      </template>
+      <template v-if="inInstance" #toolbar>
+        <div class="ui-toolbar-row">
+          <UiSearchInput
+            v-model="q"
+            class="pl-search"
+            placeholder="按昵称、状态或 ID 筛选同房玩家…"
+          />
+          <UiChipGroup v-model="scope" :options="scopeOptions" aria-label="玩家范围" />
         </div>
-        <Button v-if="data.world && data.world.worldId" text size="small" icon="pi pi-external-link" title="查看世界资料" @click.stop="openWorld(data.world.worldId)" aria-label="查看世界资料" />
-      </button>
+      </template>
+    </UiPageHeader>
 
-      <div class="pl-list">
-        <button v-for="p in players" :key="p.userId" class="pl-row" @click="openUser(p.userId)">
-          <Button v-if="String(p.userId || '').startsWith('usr_')" class="pl-copy" icon="pi pi-link" text size="small" rounded :aria-label="'复制玩家链接 ' + (p.displayName || '')" title="复制玩家链接" @click.stop="copyPlayerLink(p)" />
-          <span class="pl-dot" v-bind="trustDot(p.trustLevel)" :title="p.trustLevel || ''"></span>
-          <Avatar :image="p.userIcon || p.avatarUrl || ''" :label="(p.displayName || '?').charAt(0).toUpperCase()" shape="circle" size="normal" />
+    <UiStatePanel
+      v-if="loadErr"
+      state="error"
+      title="加载房间玩家失败"
+      :description="loadErr"
+      @retry="load"
+    >
+      <p class="pl-err-note">这不代表你不在实例中，是请求本身失败了。{{ data ? '下方仍显示上一次的快照。' : '' }}</p>
+    </UiStatePanel>
+
+    <UiStatePanel v-if="data === null && !loadErr" state="loading" title="正在读取房间玩家..." />
+
+    <template v-if="inInstance">
+      <section class="ui-card pl-hero">
+        <div
+          class="pl-hero-main"
+          :title="world.worldId ? '打开世界资料' : ''"
+          v-clickable="() => world.worldId && openWorld(world.worldId)"
+        >
+          <img
+            v-if="world.imageUrl"
+            class="pl-cover"
+            :src="world.imageUrl"
+            :alt="world.name || '世界封面'"
+            loading="lazy"
+          />
+          <div v-else class="pl-cover pl-cover-empty" aria-hidden="true">
+            <i class="pi pi-globe"></i>
+          </div>
+          <div class="pl-winfo">
+            <div class="pl-wtop">
+              <b class="world-link pl-wname" :title="worldTitle">{{ worldTitle }}</b>
+              <UiBadge tone="accent" icon="pi-users" mono>{{ occupancyText }}</UiBadge>
+            </div>
+            <div class="pl-wsub">
+              <span class="t-mono">{{ locLabelFull(data.location) }}</span>
+              <span v-if="platformText">平台 {{ platformText }}</span>
+              <span v-if="stayText" class="t-num">已停留 {{ stayText }}</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <div v-if="filteredPlayers.length" class="ui-grid-cards pl-grid">
+        <article
+          v-for="p in filteredPlayers"
+          :key="p.userId"
+          class="ui-card-interactive pl-card"
+          v-clickable="() => openUser(p)"
+        >
+          <UiAvatar
+            :src="p.userIcon || p.avatarUrl || ''"
+            :name="p.displayName || '?'"
+            :status="p.status"
+          />
           <div class="pl-info">
-            <b class="pl-name">{{ p.displayName }}</b>
-            <small class="pl-sub">{{ p.statusDescription || statusText(p.status) || p.userId }}</small>
+            <div class="pl-name-row">
+              <b class="clickable-name pl-name" :title="p.displayName">{{ p.displayName }}</b>
+              <TrustBadge :level="p.trustLevel" />
+            </div>
+            <small class="pl-sub" :title="p.statusDescription || statusText(p.status) || p.userId">
+              {{ p.statusDescription || statusText(p.status) || p.userId }}
+            </small>
+            <small v-if="joinedOf(p)" class="pl-join t-num" :title="dateTime(joinedOf(p))">
+              加入 {{ reltime(joinedOf(p)) }} · {{ fmtDuration(joinedOf(p)) }}
+            </small>
           </div>
           <span class="pl-platform" :title="platformLabel(p.platform)">
-            <i v-if="platformIcon(p.platform)" :class="'pi ' + platformIcon(p.platform)"></i>
+            <i v-if="platformIcon(p.platform)" class="pi" :class="platformIcon(p.platform)" aria-hidden="true"></i>
             <template v-else>{{ platformLabel(p.platform) }}</template>
           </span>
-        </button>
-        <div v-if="!players.length" class="empty" style="padding:20px">同房暂无私密好友（非好友玩家 API 不暴露）</div>
+          <button
+            v-if="String(p.userId || '').startsWith('usr_')"
+            type="button"
+            class="pl-copy"
+            :aria-label="'复制玩家链接 ' + (p.displayName || '')"
+            title="复制玩家链接"
+            @click="copyPlayerLink(p)"
+          >
+            <i class="pi pi-link" aria-hidden="true"></i>
+          </button>
+        </article>
       </div>
+
+      <UiStatePanel
+        v-else-if="!players.length"
+        state="empty"
+        icon="pi-users"
+        title="同房暂无好友"
+        description="非好友玩家 API 不暴露，仅能显示同房在线好友。"
+      />
+      <UiStatePanel
+        v-else
+        state="empty"
+        icon="pi-filter-slash"
+        :title="q ? `没有匹配「${q}」的同房玩家` : '当前范围内没有玩家'"
+        description="请尝试更换关键词或切换范围。"
+      >
+        <template #actions>
+          <UiButton icon="pi-filter-slash" @click="q = ''; scope = 'all'">清除筛选</UiButton>
+        </template>
+      </UiStatePanel>
     </template>
 
-    <div v-else class="empty" style="padding:32px">
-      <i class="pi pi-home" style="font-size:26px;display:block;margin-bottom:10px"></i>
-      当前不在任何 VRChat 实例中{{ data && data.error ? '（' + data.error + '）' : '' }}
-    </div>
+    <UiStatePanel
+      v-else-if="data && !loadErr"
+      state="empty"
+      icon="pi-home"
+      title="当前不在任何 VRChat 实例中"
+      description="进入 VRChat 世界后即可在此查看同房玩家。"
+    />
   </div>
 </template>
 
 <style scoped>
-.pl { padding: 4px; }
-.pl-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
-.pl-count { font-size: 11px; color: var(--text-dim); flex: 1; }
-.pl-world { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border-soft); margin-bottom: 10px; cursor: pointer; text-align: left; width: 100%; color: inherit; font-family: inherit; }
-.pl-world:hover { border-color: var(--accent); }
-.pl-world:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.pl-cover { width: 72px; height: 40px; object-fit: cover; border-radius: 6px; flex: none; }
-.pl-winfo { min-width: 0; flex: 1; }
-.pl-wname { font-size: 13px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pl-wsub { font-size: 11px; color: var(--text-dim); display: block; }
-.pl-list { display: flex; flex-direction: column; gap: 4px; }
-.pl-copy { flex: none; margin-left: auto; }
-.pl-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border-soft); cursor: pointer; text-align: left; width: 100%; color: inherit; font-family: inherit; transition: border-color 0.12s; }
-.pl-row:hover { border-color: var(--accent); }
-.pl-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.pl-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text-dim); }
-.pl-info { min-width: 0; flex: 1; }
-.pl-name { font-size: 13px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pl-sub { font-size: 11px; color: var(--text-dim); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pl-platform { font-size: 11px; color: var(--text-dim); flex: none; }
+.pl-search { flex: 1 1 240px; max-width: 420px; }
+.pl-err-note { margin: 0; font-size: 12px; color: var(--text-dim); }
 
+.pl-hero { background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 8%, var(--surface)), var(--surface)); }
+.pl-hero-main { display: flex; align-items: center; gap: 14px; min-width: 0; cursor: pointer; flex-wrap: wrap; }
+.pl-hero-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--r-md); }
+.pl-cover {
+  width: 120px;
+  height: 68px;
+  object-fit: cover;
+  border-radius: var(--r-md);
+  flex: none;
+  background: var(--surface-3);
+  border: 1px solid var(--border-soft);
+}
+.pl-cover-empty { display: flex; align-items: center; justify-content: center; color: var(--text-dim); font-size: 22px; }
+.pl-winfo { min-width: 0; flex: 1 1 260px; display: flex; flex-direction: column; gap: 6px; }
+.pl-wtop { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.pl-wname { font-size: 16px; overflow-wrap: anywhere; }
+.pl-wsub { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-dim); }
 
-@media (max-width: 899px) {
-  .pl-world { flex-wrap: wrap; }
+.pl-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.pl-card { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.pl-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pl-info { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
+.pl-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.pl-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pl-sub, .pl-join { font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.pl-platform {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: none;
+  min-height: 22px;
+  padding: 2px 7px;
+  font-size: 11px;
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+}
+.pl-copy {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.pl-copy:hover { background: var(--surface-3); color: var(--text); }
+.pl-copy:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+@media (max-width: 560px) {
+  .pl-grid { grid-template-columns: 1fr; }
+  .pl-cover { width: 96px; height: 56px; }
 }
 </style>

@@ -3,7 +3,15 @@ import { ref, computed, watch } from 'vue';
 import { store, closeGroup, copyText, openWorld } from '../store.js';
 import { get, imgUrl } from '../api.js';
 import { date } from '../utils.js';
+import { createSeqGuard } from '../utils/seq-guard.js';
+import UiButton from './ui/UiButton.vue';
+import UiSegmented from './ui/UiSegmented.vue';
+import UiAvatar from './ui/UiAvatar.vue';
+import UiBadge from './ui/UiBadge.vue';
+import UiStatePanel from './ui/UiStatePanel.vue';
+import UiFactList from './ui/UiFactList.vue';
 
+// Modal visibility mirrors store.groupModal; closing goes through closeGroup() so focus is restored.
 const visible = computed({
   get: () => !!store.groupModal,
   set: (v) => { if (!v) closeGroup(); },
@@ -14,51 +22,116 @@ const announcements = ref([]);
 const posts = ref([]);
 const hasPosts = computed(() => posts.value.length > 0);
 const loading = ref(false);
+// Persistent error state, so a failed request never looks like an empty group.
+const loadErr = ref('');
 const tab = ref('ann');
 
-watch(visible, (v) => {
-  if (v && store.groupModal) loadGroup();
+const loadGuard = createSeqGuard();
+watch(() => store.groupModal, (m) => {
+  // Reset every field when the target changes so the previous group never lingers on screen.
+  g.value = {};
+  announcements.value = [];
+  posts.value = [];
+  loadErr.value = '';
+  tab.value = 'ann';
+  if (m) loadGroup();
+  else {
+    loadGuard.begin('');
+    loading.value = false;
+  }
 });
 
 async function loadGroup() {
   const gid = typeof store.groupModal === 'string' ? store.groupModal : (store.groupModal && store.groupModal.groupId);
   if (!gid) return;
+  // The sequence guard drops responses from a previously opened group.
+  const rec = loadGuard.begin(gid);
   loading.value = true;
+  loadErr.value = '';
   try {
-    // 群组信息（缓存 30min）+ 本地历史公告（秒回）并行
-    const [d, a, p] = await Promise.allSettled([
-      get(`/api/dashboard/group?groupId=${encodeURIComponent(gid)}`),
-      get(`/api/dashboard/group-announcements?groupId=${encodeURIComponent(gid)}`),
-      get(`/api/dashboard/group-posts?groupId=${encodeURIComponent(gid)}&n=30`),
+    // Each of the three requests lands on its own as soon as it returns, so a fast
+    // announcements response is not held back by a slow group-info response.
+    const fails = [];
+    const land = async (url, assign) => {
+      try {
+        const v = await get(url);
+        if (!loadGuard.isCurrent(rec)) return;   // switched to another group: discard this response
+        // The backend can answer HTTP 200 with an error or message field; never write that into normal state.
+        if (v && !v.error && !(v.message && /失败|error|timeout|超时/i.test(String(v.message)))) assign(v);
+        else if (v && (v.error || v.message)) fails.push(String(v.error || v.message));
+      } catch (e) { fails.push(String((e && e.message) || e)); }
+    };
+    await Promise.all([
+      land(`/api/dashboard/group?groupId=${encodeURIComponent(gid)}`,
+        (v) => { g.value = v; }),
+      land(`/api/dashboard/group-announcements?groupId=${encodeURIComponent(gid)}`,
+        (v) => { announcements.value = (v && v.announcements) || []; }),
+      land(`/api/dashboard/group-posts?groupId=${encodeURIComponent(gid)}&n=30`,
+        (v) => { posts.value = (v && v.posts) || []; }),
     ]);
-    g.value = (d.status === 'fulfilled' && d.value && !d.value.error) ? d.value : { groupId: gid };
-    announcements.value = (a.status === 'fulfilled' && a.value && a.value.announcements) || [];
-    posts.value = (p.status === 'fulfilled' && p.value && p.value.posts) || [];
-  } catch {
-    g.value = { groupId: gid };
+    if (!loadGuard.isCurrent(rec)) return;
+    if ((!g.value || !g.value.groupId) && fails.length) {
+      loadErr.value = fails[0];
+    }
+    // Default tab: announcements first, then posts, then rooms.
+    tab.value = hasAnnouncements.value ? 'ann' : (hasPosts.value ? 'posts' : 'rooms');
+  } catch (e) {
+    if (!loadGuard.isCurrent(rec)) return;
+    loadErr.value = String((e && e.message) || e || '加载失败');
+  } finally {
+    if (loadGuard.isCurrent(rec)) loading.value = false;
   }
-  loading.value = false;
-  // 默认 tab：有公告进公告，有帖子进帖子，否则进房间
-  tab.value = hasAnnouncements.value ? 'ann' : (hasPosts.value ? 'posts' : 'rooms');
 }
 
-// 当前公告（get_group_info includeAnnouncement）
+// Current announcement (get_group_info includeAnnouncement).
 const currentAnn = computed(() => (g.value.announcement && (g.value.announcement.text || g.value.announcement.title)) ? g.value.announcement : null);
-// 历史公告（去重当前公告：通知 ID 相同）
+// Past announcements, excluding the current one (same notification id).
 const historyAnn = computed(() => announcements.value.filter((a) => !currentAnn.value || a.eventId !== currentAnn.value.id));
 const hasAnnouncements = computed(() => !!currentAnn.value || historyAnn.value.length > 0);
-const hasRooms = computed(() => (g.value.instances || []).length > 0);
+const rooms = computed(() => (Array.isArray(g.value.instances) ? g.value.instances : []));
+const hasRooms = computed(() => rooms.value.length > 0);
 
-// 群组横幅：bannerId 是 file_xxx
-const bannerUrl = computed(() => {
-  const b = g.value.bannerId || g.value.bannerUrl || '';
-  return b.startsWith('file_') ? `https://api.vrchat.cloud/api/1/file/${b}/1/file` : b;
+const tabOptions = computed(() => {
+  const opts = [];
+  if (hasAnnouncements.value) opts.push({ value: 'ann', label: '公告', icon: 'pi-megaphone' });
+  if (hasPosts.value) opts.push({ value: 'posts', label: '帖子', icon: 'pi-comments', count: posts.value.length });
+  if (hasRooms.value) opts.push({ value: 'rooms', label: '群组房间', icon: 'pi-map-marker', count: rooms.value.length });
+  return opts;
 });
+
+function fileUrl(raw) {
+  const s = String(raw || '');
+  return s.startsWith('file_') ? `https://api.vrchat.cloud/api/1/file/${s}/1/file` : s;
+}
+// Banner: bannerId is a file_xxx id.
+const bannerUrl = computed(() => fileUrl(g.value.bannerId || g.value.bannerUrl || ''));
+const iconUrl = computed(() => {
+  const m = store.groupModal;
+  const modalIcon = (m && typeof m === 'object' && m.iconUrl) ? m.iconUrl : '';
+  return fileUrl(g.value.iconUrl || modalIcon || '');
+});
+
+function openVrcPage() {
+  if (!g.value || !g.value.groupId) return;
+  window.open(`https://vrchat.com/home/group/${g.value.groupId}`, '_blank', 'noopener');
+}
 
 const joinLabels = { open: '开放', invite: '邀请制', closed: '关闭', request: '申请制' };
 function joinLabel(s) { return joinLabels[s] || s || ''; }
 
-// 群组房间：从 location/instanceId 解析实例类型与区域（groupAccessType(plus) / region(eu)）
+const groupFacts = computed(() => {
+  const x = g.value;
+  const items = [
+    { label: '成员数', value: x.memberCount != null ? Number(x.memberCount).toLocaleString() : '—' },
+    { label: '加入方式', value: x.joinState ? joinLabel(x.joinState) : '—' },
+  ];
+  if (x.shortCode) items.push({ label: '短码', value: String(x.shortCode), mono: true, copyable: true });
+  if (x.isVerified != null) items.push({ label: '认证状态', value: x.isVerified ? '已验证' : '未验证' });
+  items.push({ label: '群组 ID', value: x.groupId || '—', mono: true, copyable: !!x.groupId });
+  return items;
+});
+
+// Group rooms: instance type and region are parsed from the location, e.g. groupAccessType(plus) and region(eu).
 function instInfo(inst) {
   const loc = inst.location || inst.instanceId || '';
   const am = loc.match(/groupAccessType\((\w+)\)/);
@@ -70,174 +143,184 @@ function instInfo(inst) {
     region: rm ? rm[1].toUpperCase() : '',
   };
 }
+function accessTone(access) {
+  if (access === 'plus') return 'star';
+  if (access === 'public') return 'success';
+  if (access === 'members') return 'accent';
+  return 'neutral';
+}
 </script>
 
 <template>
-  <Dialog v-model:visible="visible" :header="g.name || '群组'" :style="{ width: 'min(600px, 94vw)' }" :dismissable-mask="true" :modal="true" :maximizable="!store.isMobile" :closeOnEscape="true">
-    <div v-if="loading" class="loading-mini"><ProgressSpinner style="width:28px;height:28px" strokeWidth="3" /></div>
-    <div v-else-if="!g.groupId" class="empty" style="padding:20px">群组信息不可用</div>
+  <Dialog v-model:visible="visible" :header="g.name || '群组'" :style="{ width: 'min(600px, 92vw)' }" :dismissable-mask="true" :modal="true" :maximizable="!store.isMobile" :closeOnEscape="true">
+    <UiStatePanel v-if="loading" state="loading" compact title="正在加载群组信息" />
+    <!-- The error branch precedes the unavailable branch so a failed request is never mistaken for an empty or dissolved group. -->
+    <UiStatePanel
+      v-else-if="loadErr"
+      state="error"
+      compact
+      title="群组信息加载失败"
+      :description="loadErr + '。这不代表该群组不存在，是请求失败了。'"
+      @retry="loadGroup"
+    />
+    <UiStatePanel
+      v-else-if="!g.groupId"
+      state="empty"
+      compact
+      icon="pi-shield"
+      title="群组信息不可用"
+      description="VRChat 接口未返回该群组（可能已解散或无权访问）"
+    />
     <div v-else class="gd">
-      <div v-if="bannerUrl" class="gd-banner"><img :src="imgUrl(bannerUrl)" alt="" loading="lazy" /></div>
-      <div class="gd-title">
-        <h3>
-          {{ g.name || g.groupId }}
-          <Tag v-if="g.isVerified" value="已验证" severity="info" rounded />
-        </h3>
-        <div class="gd-meta">
-          <span v-if="g.shortCode" class="mono">{{ g.shortCode }}</span>
-          <span v-if="g.memberCount != null">{{ Number(g.memberCount).toLocaleString() }} 成员</span>
-          <span v-if="g.joinState">{{ joinLabel(g.joinState) }}</span>
-        </div>
-        <div class="gd-uid">
-          <span class="mono text-dim">{{ g.groupId }}</span>
-          <Button icon="pi pi-copy" text size="small" rounded :aria-label="'复制群组 ID'" @click="copyText(g.groupId)" />
+      <div class="gd-hero">
+        <div v-if="bannerUrl" class="gd-banner"><img :src="imgUrl(bannerUrl)" :alt="(g.name || '群组') + ' 横幅'" loading="lazy" @error="(e) => { e.target.style.display = 'none'; }" /></div>
+        <div class="gd-header" :class="{ 'has-banner': !!bannerUrl }">
+          <UiAvatar class="gd-icon" :src="iconUrl" :name="g.name || g.groupId" size="xl" shape="rounded" />
+          <div class="gd-title">
+            <h3>
+              {{ g.name || g.groupId }}
+              <UiBadge v-if="g.isVerified" tone="info" icon="pi-verified">已验证</UiBadge>
+            </h3>
+            <div v-if="g.shortCode" class="gd-code t-mono">#{{ g.shortCode }}</div>
+          </div>
         </div>
       </div>
 
       <div v-if="(g.tags || []).length" class="gd-tags">
-        <span v-for="t in g.tags" :key="t" class="gd-tag">{{ t }}</span>
+        <UiBadge v-for="t in g.tags" :key="t">{{ t }}</UiBadge>
       </div>
 
-      <div v-if="g.description" class="gd-desc">{{ g.description }}</div>
+      <p v-if="g.description" class="gd-desc">{{ g.description }}</p>
 
-      <!-- 选项卡：公告 / 群组房间（无内容则隐藏对应页） -->
-      <Tabs v-if="hasAnnouncements || hasRooms || hasPosts" v-model:value="tab" class="gd-tabs">
-        <TabList>
-          <Tab v-if="hasAnnouncements" value="ann">公告</Tab>
-          <Tab v-if="hasPosts" value="posts">帖子（{{ posts.length }}）</Tab>
-          <Tab v-if="hasRooms" value="rooms">群组房间（{{ (g.instances || []).length }}）</Tab>
-        </TabList>
-        <TabPanels>
-          <!-- 公告页 -->
-          <TabPanel v-if="hasAnnouncements" value="ann">
-            <div class="gd-ann-wrap">
-              <div v-if="currentAnn" class="gd-ann">
-                <div class="gd-sec-label">当前公告</div>
-                <b>{{ currentAnn.title }}</b>
-                <div class="gd-ann-text">{{ currentAnn.text }}</div>
-              </div>
-              <div v-if="historyAnn.length" class="gd-ann-list">
-                <div class="gd-sec-label">历史公告（{{ historyAnn.length }}）</div>
-                <div v-for="a in historyAnn" :key="a.eventId" class="gd-ann-item">
-                  <div class="gd-ann-item-head">
-                    <b>{{ a.title }}</b>
-                    <span class="mono text-dim">{{ date(a.createdAt) }}</span>
-                  </div>
-                  <div class="gd-ann-text">{{ a.text }}</div>
-                </div>
+      <UiFactList :items="groupFacts" :columns="2" />
+
+      <!-- Tabs: announcements / posts / group rooms; a tab without content is hidden -->
+      <UiSegmented v-if="tabOptions.length" v-model="tab" :options="tabOptions" aria-label="群组内容分区" />
+
+      <section v-if="tab === 'ann' && hasAnnouncements" class="gd-pane">
+        <div v-if="currentAnn" class="gd-card">
+          <h4 class="gd-sec-label">当前公告</h4>
+          <strong class="gd-card-title">{{ currentAnn.title }}</strong>
+          <div class="gd-text">{{ currentAnn.text }}</div>
+        </div>
+        <div v-if="historyAnn.length" class="gd-list">
+          <h4 class="gd-sec-label">历史公告（{{ historyAnn.length }}）</h4>
+          <div v-for="a in historyAnn" :key="a.eventId" class="gd-card">
+            <div class="gd-card-head">
+              <strong class="gd-card-title">{{ a.title }}</strong>
+              <span class="gd-date t-mono">{{ date(a.createdAt) }}</span>
+            </div>
+            <div class="gd-text">{{ a.text }}</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Posts: the group notification feed (title / text / image / time) -->
+      <section v-else-if="tab === 'posts' && hasPosts" class="gd-pane">
+        <div class="gd-list">
+          <div v-for="p in posts" :key="p.id" class="gd-card">
+            <div class="gd-card-head">
+              <strong class="gd-card-title">{{ p.title || '（无标题）' }}</strong>
+              <span class="gd-card-meta">
+                <UiBadge v-if="p.visibility && p.visibility !== 'public'" tone="warn">{{ p.visibility === 'private' ? '私密' : p.visibility }}</UiBadge>
+                <span class="gd-date t-mono">{{ date(p.createdAt) }}</span>
+              </span>
+            </div>
+            <img v-if="p.imageUrl" :src="imgUrl(p.imageUrl)" class="gd-post-img" :alt="'帖子配图：' + (p.title || '无标题')" loading="lazy" @error="(e) => { e.target.style.display = 'none'; }" />
+            <div class="gd-text">{{ p.text }}</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Rooms: live instances of this group -->
+      <section v-else-if="tab === 'rooms' && hasRooms" class="gd-pane">
+        <div class="gd-list">
+          <div v-for="(inst, i) in rooms" :key="inst.instanceId || i" class="gd-inst-item" :title="inst.worldId ? '打开世界' : ''" v-clickable="() => (inst.worldId && openWorld(inst.worldId))">
+            <img v-if="inst.worldImageUrl" :src="imgUrl(inst.worldImageUrl)" class="gd-inst-img" :alt="(inst.worldName || '群组房间') + ' 封面'" loading="lazy" @error="(e) => { e.target.style.display = 'none'; }" />
+            <span v-else class="gd-inst-img gd-inst-img-empty"><i class="pi pi-globe" aria-hidden="true"></i></span>
+            <div class="gd-inst-body">
+              <strong class="gd-inst-name">{{ inst.worldName || '群组房间' }}</strong>
+              <div class="gd-inst-meta">
+                <span v-if="inst.memberCount != null"><i class="pi pi-users" aria-hidden="true"></i> {{ inst.memberCount }}/{{ inst.worldCapacity || '?' }}</span>
+                <UiBadge v-if="instInfo(inst).region" mono>{{ instInfo(inst).region }}</UiBadge>
+                <UiBadge v-if="instInfo(inst).accessLabel" :tone="accessTone(instInfo(inst).access)">{{ instInfo(inst).accessLabel }}</UiBadge>
+                <span v-if="inst.worldAuthor" class="gd-inst-author">{{ inst.worldAuthor }}</span>
               </div>
             </div>
-          </TabPanel>
-          <!-- 帖子页：群组通知帖流（title/text/图/时间；visibility public） -->
-          <TabPanel v-if="hasPosts" value="posts">
-            <div class="gd-post-list">
-              <div v-for="p in posts" :key="p.id" class="gd-post">
-                <div class="gd-post-head">
-                  <b>{{ p.title || '（无标题）' }}</b>
-                  <span class="mono text-dim">{{ date(p.createdAt) }}</span>
-                  <Tag v-if="p.visibility && p.visibility !== 'public'" :value="p.visibility === 'private' ? '私密' : p.visibility" severity="warn" />
-                </div>
-                <img v-if="p.imageUrl" :src="p.imageUrl" class="gd-post-img" alt="" loading="lazy" />
-                <div class="gd-post-text">{{ p.text }}</div>
-              </div>
-            </div>
-          </TabPanel>
-          <!-- 房间页 -->
-          <TabPanel v-if="hasRooms" value="rooms">
-            <div class="gd-inst">
-              <div v-for="(inst, i) in g.instances" :key="i" class="gd-inst-item" v-clickable="(e) => (inst.worldId && openWorld(inst.worldId))" :title="inst.worldId ? '点击打开世界' : ''">
-                <img v-if="inst.worldImageUrl" :src="imgUrl(inst.worldImageUrl)" class="gd-inst-img" alt="" loading="lazy" />
-                <div class="gd-inst-body">
-                  <b class="gd-inst-name">{{ inst.worldName || '群组房间' }}</b>
-                  <div class="gd-inst-meta">
-                    <span v-if="inst.memberCount != null"><i class="pi pi-users"></i> {{ inst.memberCount }}/{{ inst.worldCapacity || '?' }}</span>
-                    <span v-if="instInfo(inst).region">{{ instInfo(inst).region }}</span>
-                    <span v-if="instInfo(inst).accessLabel" class="gd-inst-access" :class="'access-' + instInfo(inst).access">{{ instInfo(inst).accessLabel }}</span>
-                    <span v-if="inst.worldAuthor" class="text-dim">{{ inst.worldAuthor }}</span>
-                  </div>
-                </div>
-                <Button v-if="inst.instanceId" icon="pi pi-copy" text size="small" rounded :aria-label="'复制实例 ID'" @click.stop="copyText(inst.instanceId)" />
-              </div>
-            </div>
-          </TabPanel>
-        </TabPanels>
-      </Tabs>
+            <UiButton v-if="inst.instanceId" variant="ghost" size="xs" icon="pi-copy" title="复制实例 ID" @click.stop="copyText(inst.instanceId)" />
+          </div>
+        </div>
+      </section>
+
+      <div class="gd-actions">
+        <UiButton variant="outline" icon="pi-copy" @click="copyText(g.groupId)">复制 ID</UiButton>
+        <UiButton variant="primary" icon="pi-external-link" @click="openVrcPage">打开 VRChat 页</UiButton>
+      </div>
     </div>
   </Dialog>
 </template>
 
 <style scoped>
-.loading-mini { display: flex; justify-content: center; padding: 30px; }
 .gd { display: flex; flex-direction: column; gap: 12px; }
+.gd-hero { display: flex; flex-direction: column; }
 .gd-banner {
-  border-radius: 10px;
+  border-radius: var(--r-md);
   overflow: hidden;
   border: 1px solid var(--border);
-  max-height: 180px;
-}
-.gd-banner img { width: 100%; object-fit: cover; display: block; max-height: 180px; }
-.gd-title h3 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 8px; }
-.gd-meta { display: flex; gap: 10px; color: var(--text-dim); font-size: 12px; margin-top: 4px; flex-wrap: wrap; }
-.gd-uid { display: flex; align-items: center; gap: 4px; margin-top: 2px; }
-.gd-tags { display: flex; gap: 6px; flex-wrap: wrap; }
-.gd-tag {
-  font-size: 10.5px;
-  color: var(--text-dim);
-  background: var(--surface-3);
-  border: 1px solid var(--border);
-  padding: 2px 8px;
-  border-radius: 999px;
-}
-.gd-desc { color: var(--text-dim); font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; max-height: 140px; overflow-y: auto; }
-
-/* 选项卡 */
-.gd-tabs { margin-top: 2px; }
-.gd-tabs :deep(.p-tablist-tab) { font-size: 12.5px; padding: 8px 14px; }
-
-.gd-sec-label { font-size: 11px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 6px; }
-
-/* 公告 */
-.gd-ann-wrap { display: flex; flex-direction: column; gap: 12px; }
-.gd-ann {
+  max-height: 160px;
   background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
-.gd-ann-list { display: flex; flex-direction: column; gap: 8px; }
-.gd-ann-item {
-  background: var(--surface);
+.gd-banner img { width: 100%; height: 160px; object-fit: cover; display: block; }
+.gd-header { display: flex; align-items: flex-end; gap: 12px; min-width: 0; }
+.gd-header.has-banner { margin-top: -28px; padding: 0 12px; }
+.gd-icon { border: 2px solid var(--surface); box-shadow: 0 4px 12px var(--shadow-soft); }
+.gd-title { flex: 1; min-width: 0; padding-top: 4px; }
+.gd-title h3 { margin: 0; font-size: 18px; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.gd-code { font-size: 12px; margin-top: 2px; color: var(--text-dim); }
+.gd-tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.gd-desc {
+  margin: 0;
+  color: var(--text-dim);
+  background: var(--surface-2);
   border: 1px solid var(--border-soft);
-  border-radius: 8px;
+  border-radius: var(--r-sm);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.gd-pane { display: flex; flex-direction: column; gap: 12px; }
+.gd-list { display: flex; flex-direction: column; gap: 8px; }
+.gd-sec-label { margin: 0 0 4px; font-size: 11px; font-weight: 700; color: var(--text-dim); letter-spacing: 0.4px; }
+.gd-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r-sm);
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
-.gd-ann-item-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.gd-ann-item-head .mono { font-size: 11px; white-space: nowrap; }
-.gd-ann-text { color: var(--text); font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; max-height: 180px; overflow-y: auto; }
-.gd-post-list { display: flex; flex-direction: column; gap: 8px; }
-.gd-post { background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; }
-.gd-post-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
-.gd-post-head b { font-size: 13px; }
-.gd-post-img { max-width: 100%; border-radius: 6px; margin-top: 6px; }
-.gd-post-text { font-size: 12px; color: var(--text); line-height: 1.7; margin-top: 5px; white-space: pre-wrap; word-break: break-word;; max-height: 220px; overflow-y: auto; }
+.gd-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.gd-card-title { font-size: 13px; color: var(--text); }
+.gd-card-meta { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.gd-date { font-size: 11px; color: var(--text-dim); white-space: nowrap; }
+.gd-text { color: var(--text); font-size: 12px; line-height: 1.7; white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto; }
+.gd-post-img { max-width: 100%; border-radius: var(--r-xs); }
 
-/* 群组房间 */
-.gd-inst { display: flex; flex-direction: column; gap: 6px; }
+/* Group rooms */
 .gd-inst-item {
   display: flex;
   align-items: center;
   gap: 10px;
   background: var(--surface-2);
   border: 1px solid var(--border-soft);
-  border-radius: 8px;
+  border-radius: var(--r-sm);
   padding: 8px 10px;
-  font-size: 12.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: border-color 0.12s, background 0.12s;
 }
@@ -246,22 +329,15 @@ function instInfo(inst) {
   width: 42px;
   height: 42px;
   object-fit: cover;
-  border-radius: 6px;
+  border-radius: var(--r-xs);
   border: 1px solid var(--border);
   flex: none;
 }
+.gd-inst-img-empty { display: inline-flex; align-items: center; justify-content: center; background: var(--surface-3); color: var(--text-dim); }
 .gd-inst-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .gd-inst-name { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.gd-inst-meta { display: flex; align-items: center; gap: 8px; color: var(--text-dim); font-size: 11.5px; flex-wrap: wrap; }
+.gd-inst-meta { display: flex; align-items: center; gap: 8px; color: var(--text-dim); font-size: 11px; flex-wrap: wrap; }
 .gd-inst-meta .pi-users { font-size: 10px; }
-.gd-inst-access {
-  font-size: 10.5px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-3);
-  border: 1px solid var(--border);
-}
-.gd-inst-access.access-plus { color: var(--star); border-color: color-mix(in srgb, var(--star) 40%, var(--border)); }
-.gd-inst-access.access-public { color: #2bcf5c; border-color: color-mix(in srgb, #2bcf5c 40%, var(--border)); }
-.gd-inst-access.access-members { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 40%, var(--border)); }
+.gd-inst-author { color: var(--text-dim); }
+.gd-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; padding-top: 8px; border-top: 1px solid var(--border-soft); }
 </style>

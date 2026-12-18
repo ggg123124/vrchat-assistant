@@ -1,27 +1,53 @@
 <script setup>
-import { computed } from 'vue';
-import { store, openUser, openInstance, openWorld } from '../store.js';
-import { trustColor, avatarLabel, platformLabel, platformIcon, locLabelFull } from '../utils.js';
-import { useFriendGroups, friendDotStyle } from '../composables/useFriendGroups.js';
+// FriendsView: friends clustered by world / room (same data source as RightBar via useFriendGroups).
+import { computed, ref } from 'vue';
+import { store, openUser, openInstance, openWorld, toggleWatch } from '../store.js';
+import { post } from '../api.js';
+import { toast } from '../toast.js';
+import { confirm } from '../confirm.js';
+import { trustColor, platformLabel, platformIcon, locLabelFull } from '../utils.js';
+import { useFriendGroups } from '../composables/useFriendGroups.js';
+import UiPageHeader from '../components/ui/UiPageHeader.vue';
+import UiSegmented from '../components/ui/UiSegmented.vue';
+import UiSearchInput from '../components/ui/UiSearchInput.vue';
+import UiAvatar from '../components/ui/UiAvatar.vue';
+import UiBadge from '../components/ui/UiBadge.vue';
+import UiStatePanel from '../components/ui/UiStatePanel.vue';
 
-// 分组/折叠/签名/状态点统一走公共 composable（C5，与右侧好友栏同源）
-const { collapsed, toggleGroup, isCollapsed, sameInstanceOf, sameWorldOf, groupByWorld, statusText, locText, avatarOf, groupIcon, nameFor, roomLabelOf } = useFriendGroups();
+// Grouping / collapse / signature logic is shared with RightBar (offline group collapsed by default).
+const {
+  toggleGroup, isCollapsed, sameInstanceOf, sameWorldOf, groupByWorld,
+  statusText, locText, avatarOf, groupIcon, nameFor, roomLabelOf,
+} = useFriendGroups();
 
-const tabOptions = [
-  { label: '全部', value: 'all' },
-  { label: '同实例', value: 'same' },
-  { label: '同世界', value: 'sworld' },
-  { label: '收藏', value: 'fav' },
-  { label: '关注', value: 'watch' },
-];
+function onToggleGroup(key) {
+  toggleGroup(key);
+}
 
 const sameInstance = computed(() => sameInstanceOf(store.onlineFriends));
 const sameWorld = computed(() => sameWorldOf(store.onlineFriends));
 
+const totalCount = computed(() => (store.friends || []).length);
+const onlineCount = computed(() => (store.onlineFriends || []).length);
+
+const tabOptions = computed(() => [
+  { label: '全部', value: 'all' },
+  { label: '同实例', value: 'same', count: sameInstance.value.length || undefined },
+  { label: '同世界', value: 'sworld', count: sameWorld.value.length || undefined },
+  { label: '收藏', value: 'fav' },
+  { label: '关注', value: 'watch' },
+]);
+
 const grouped = computed(() => {
-  let list = store.friends;
-  const q = store.friendsSearch.trim().toLowerCase();
-  if (q) list = list.filter((f) => (f.displayName || '').toLowerCase().includes(q) || (f.userId || '').includes(q));
+  let list = store.friends || [];
+  const q = (store.friendsSearch || '').trim().toLowerCase();
+  if (q) {
+    list = list.filter((f) => {
+      const hay = [nameFor(f), f.displayName, f.memo, f.worldName, f.statusDescription, f.userId]
+        .map((x) => String(x || '').toLowerCase());
+      return hay.some((h) => h.includes(q));
+    });
+  }
   if (store.friendsTab === 'fav') list = list.filter((f) => store.favFriendIds && store.favFriendIds.has(f.userId));
   if (store.friendsTab === 'watch') list = list.filter((f) => store.watchlistIds.has(f.userId));
   if (store.friendsTab === 'same') return { same: sameInstance.value, sworld: [], groups: [], offline: [] };
@@ -30,17 +56,60 @@ const grouped = computed(() => {
   const si = new Set(sameInstance.value.map((f) => f.userId));
   const sw = new Set(sameWorld.value.map((f) => f.userId));
   const onlineList = list.filter((f) => f.isOnline && !si.has(f.userId) && !sw.has(f.userId));
-  const groups = groupByWorld(onlineList);
-  const offline = list.filter((f) => !f.isOnline);
   return {
     same: store.friendsTab === 'all' ? sameInstance.value : [],
     sworld: store.friendsTab === 'all' ? sameWorld.value : [],
-    groups,
-    offline,
+    groups: groupByWorld(onlineList),
+    offline: list.filter((f) => !f.isOnline),
   };
 });
 
-// 在线时长（服务返回 lastOnline/lastSeen；对齐 get_online_friends onlineSince 口径的近似）
+// Flattened section model so one template renders every group kind.
+const sections = computed(() => {
+  const g = grouped.value;
+  const out = [];
+  const myLoc = (store.me && store.me.location) || '';
+  if (g.same.length) {
+    out.push({
+      key: 'same', kind: 'same', title: '同实例好友', icon: 'pi-map-marker', tone: 'ok',
+      list: g.same, roomLoc: myLoc, roomText: locLabelFull(myLoc), cover: '', worldId: '', showRoom: false,
+    });
+  }
+  if (g.sworld && g.sworld.length) {
+    out.push({
+      key: 'sworld', kind: 'sworld', title: '同世界好友', icon: 'pi-compass', tone: 'info',
+      list: g.sworld, roomLoc: myLoc, roomText: locLabelFull(myLoc), cover: '', worldId: '', showRoom: true,
+    });
+  }
+  g.groups.forEach((x, i) => {
+    const key = 'w:' + (x.worldId || x.label);
+    const icon = x.label === '私密实例' ? 'pi-lock' : (x.label === '网页端在线' ? 'pi-desktop' : 'pi-globe');
+    out.push({
+      key, uid: key + '#' + i, kind: 'world', title: x.label, icon, tone: 'neutral',
+      list: x.list, roomLoc: x.locFrom || (x.list[0] && x.list[0].location) || '',
+      roomText: x.mixedRooms ? '' : (x.loc || ''), cover: groupIcon(x),
+      worldId: String(x.worldId || '').startsWith('wrld_') ? x.worldId : '',
+      mixed: !!x.mixedRooms, roomCount: x.roomCount || 0, showRoom: !!x.mixedRooms,
+    });
+  });
+  if (g.offline.length) {
+    out.push({
+      key: 'offline', kind: 'offline', title: '离线', icon: 'pi-moon', tone: 'neutral',
+      list: g.offline, roomLoc: '', roomText: '', cover: '', worldId: '', showRoom: false,
+    });
+  }
+  return out.map((s) => ({ uid: s.key, mixed: false, roomCount: 0, ...s }));
+});
+
+const hasAny = computed(() => sections.value.length > 0);
+
+const emptyText = computed(() => {
+  if (store.friendsSearch) return '无匹配好友，试试清空搜索或切换分组';
+  if (store.friendsTab === 'fav') return '收藏名单为空，在好友资料弹窗点击收藏加入';
+  if (store.friendsTab === 'watch') return '关注名单为空，在好友资料弹窗点击关注加入';
+  return '当前分组没有好友，切换到「全部」查看';
+});
+
 function onlineSince(f) {
   if (!f.isOnline) return '';
   const t = f.lastOnline || f.lastSeen;
@@ -53,7 +122,7 @@ function onlineSince(f) {
   const h = Math.floor(m / 60);
   return h + ' 小时' + (m % 60 ? ' ' + (m % 60) + ' 分' : '');
 }
-// 离线时长（上次在线时刻距今）
+
 function offlineSince(f) {
   if (f.isOnline) return '';
   const t = f.lastOffline || f.lastSeen;
@@ -65,222 +134,342 @@ function offlineSince(f) {
   if (h < 48) return h + ' 小时前';
   return Math.floor(h / 24) + ' 天前';
 }
+
+function durationOf(f) {
+  return f.isOnline ? onlineSince(f) : offlineSince(f);
+}
+
+function trustTitle(f) {
+  return nameFor(f) + (f.trustLevel ? '（信任等级: ' + f.trustLevel + '）' : '');
+}
+
+const busy = ref(new Set());
+function setBusy(id, on) {
+  const s = new Set(busy.value);
+  if (on) s.add(id); else s.delete(id);
+  busy.value = s;
+}
+
+const isFav = (f) => !!(store.favFriendIds && store.favFriendIds.has(f.userId));
+const isWatched = (f) => store.watchlistIds.has(f.userId);
+
+async function onToggleFav(f) {
+  const id = 'fav:' + f.userId;
+  if (!f.userId || busy.value.has(id)) return;
+  setBusy(id, true);
+  try {
+    if (isFav(f)) {
+      const ok = await confirm({ message: '确认取消收藏该好友？不可恢复。', header: '取消收藏', acceptLabel: '取消收藏' });
+      if (!ok) return;
+      const r = await post('/api/dashboard/favorite-remove', { type: 'friend', id: f.userId });
+      if (r && r.ok) {
+        store.favFriendIds = new Set([...store.favFriendIds].filter((x) => x !== f.userId));
+        toast('已取消收藏好友', 'success');
+      } else toast((r && r.error) || '取消失败', 'error');
+    } else {
+      const r = await post('/api/dashboard/favorite-add', { type: 'friend', id: f.userId });
+      if (r && r.ok) {
+        store.favFriendIds = new Set([...store.favFriendIds, f.userId]);
+        toast('已收藏好友', 'success');
+      } else toast((r && r.error) || '收藏失败', 'error');
+    }
+  } catch (e) {
+    toast('收藏操作失败：' + String((e && e.message) || e), 'error');
+  } finally {
+    setBusy(id, false);
+  }
+}
+
+async function onToggleWatch(f) {
+  const id = 'watch:' + f.userId;
+  if (!f.userId || busy.value.has(id)) return;
+  setBusy(id, true);
+  try {
+    const msg = await toggleWatch(f.userId, nameFor(f));
+    if (msg) toast(msg, msg.includes('失败') ? 'error' : 'success');
+  } finally {
+    setBusy(id, false);
+  }
+}
 </script>
 
 <template>
-  <div class="friends-view">
-    <div class="fv-head">
-      <h2><i class="pi pi-users"></i> 好友位置</h2>
-    </div>
+  <div class="ui-page friends-view" data-view-ready="friends">
+    <UiPageHeader
+      title="好友位置"
+      icon="pi-users"
+      :badge="`${onlineCount} 在线 / ${totalCount}`"
+      subtitle="按所在世界与房间实时聚类好友在线状态"
+    >
+      <template #toolbar>
+        <div class="ui-toolbar-row">
+          <UiSegmented v-model="store.friendsTab" :options="tabOptions" aria-label="好友视图筛选" />
+          <UiSearchInput
+            v-model="store.friendsSearch"
+            class="fv-search"
+            placeholder="搜索好友名称、备注或世界…"
+          />
+        </div>
+      </template>
+    </UiPageHeader>
 
-    <div class="fv-toolbar">
-      <SelectButton v-model="store.friendsTab" :options="tabOptions" optionLabel="label" optionValue="value" size="small" />
-      <span class="ft-spacer"></span>
-      <InputText v-model="store.friendsSearch" placeholder="搜索好友…" class="fv-search" aria-label="搜索好友" />
-    </div>
-
-    <div v-if="!store.friends.length" class="empty">
-      <i class="pi pi-users empty-icon" aria-hidden="true"></i>
-      暂无好友数据
-      <small>正在同步好友列表…</small>
-    </div>
+    <UiStatePanel
+      v-if="!totalCount"
+      state="empty"
+      icon="pi-users"
+      title="暂无好友数据"
+      description="正在同步好友列表…"
+    />
 
     <template v-else>
-      <!-- 同实例 -->
-      <div v-if="grouped.same.length" class="fg">
-        <div class="fg-head accent" title="点击折叠/展开" v-clickable="(e) => (toggleGroup('same'))" >
-          <i class="pi pi-map-marker"></i>
-          <span>同实例好友</span>
-          <span v-if="locLabelFull(store.me.location)" class="fg-loc" @click.stop="openInstance(store.me.location)" :title="'查看房间信息'">{{ locLabelFull(store.me.location) }}</span>
-          <span class="fg-count">{{ grouped.same.length }}</span>
-          <i class="pi fg-arrow" :class="isCollapsed('same') ? 'pi-chevron-down' : 'pi-chevron-up'"></i>
-        </div>
-        <div v-if="!isCollapsed('same')" class="fg-body">
-          <div v-for="f in grouped.same" :key="f.userId" class="friend-card" v-clickable="(e) => (openUser(f.userId))" >
-            <Avatar :image="avatarOf(f)" shape="circle" :label="avatarLabel(avatarOf(f), f.displayName)" />
-            <div class="fc-text">
-              <b :style="{ color: trustColor(f.trustLevel) }">{{ nameFor(f) }}</b>
-              <small v-if="f.memo" class="fc-memo" :title="'备注：' + f.memo">{{ f.memo }}</small>
-              <small v-if="f.worldName" class="fc-loc" @click.stop="openWorld(f.worldId)" :title="'打开世界：' + f.worldName"><i class="pi pi-globe"></i> {{ f.worldName }}</small>
-              <small><span class="fc-dot" :style="friendDotStyle(f)"></span>{{ statusText(f) }}<i v-if="platformIcon(f.platform)" class="pi fc-plat" :class="platformIcon(f.platform)" :title="platformLabel(f.platform)"></i><template v-if="onlineSince(f)"> · {{ onlineSince(f) }}</template></small>
+      <section v-for="s in sections" :key="s.uid" class="ui-card room-section" :class="`is-${s.kind}`">
+        <header class="room-head" :class="{ 'is-collapsed': isCollapsed(s.key) }">
+          <UiAvatar
+            v-if="s.cover"
+            :src="s.cover"
+            :name="s.title"
+            shape="rounded"
+            size="md"
+          />
+          <span v-else class="room-icon" :class="`tone-${s.tone}`" aria-hidden="true">
+            <i class="pi" :class="s.icon"></i>
+          </span>
+
+          <div class="room-titles">
+            <div class="room-title-row">
+              <span
+                v-if="s.worldId"
+                class="world-link room-title"
+                :title="'打开世界: ' + s.title"
+                v-clickable="() => openWorld(s.worldId)"
+              >{{ s.title }}</span>
+              <span v-else class="room-title">{{ s.title }}</span>
+
+              <span
+                v-if="s.roomText"
+                class="room-chip t-num"
+                title="查看房间信息"
+                v-clickable="() => openInstance(s.roomLoc)"
+              ><i class="pi pi-map-marker" aria-hidden="true"></i>{{ s.roomText }}</span>
+
+              <UiBadge
+                v-if="s.mixed"
+                tone="warn"
+                icon="pi-sitemap"
+                title="该世界下有多个房间，成员分别在不同房间"
+              >{{ s.roomCount }} 个房间</UiBadge>
             </div>
           </div>
-        </div>
-      </div>
 
-      <!-- 同世界（同世界不同实例） -->
-      <div v-if="grouped.sworld && grouped.sworld.length" class="fg">
-        <div class="fg-head" title="同世界、不同实例的在线好友，点击折叠/展开" v-clickable="(e) => (toggleGroup('sworld'))" >
-          <i class="pi pi-compass"></i>
-          <span>同世界好友</span>
-          <span v-if="locLabelFull(store.me.location)" class="fg-loc" @click.stop="openInstance(store.me.location)" :title="'查看我所在房间'">{{ locLabelFull(store.me.location) }}</span>
-          <span class="fg-count">{{ grouped.sworld.length }}</span>
-          <i class="pi fg-arrow" :class="isCollapsed('sworld') ? 'pi-chevron-down' : 'pi-chevron-up'"></i>
-        </div>
-        <div v-if="!isCollapsed('sworld')" class="fg-body">
-          <div v-for="f in grouped.sworld" :key="f.userId" class="friend-card" v-clickable="(e) => (openUser(f.userId))" >
-            <Avatar :image="avatarOf(f)" shape="circle" :label="avatarLabel(avatarOf(f), f.displayName)" />
-            <div class="fc-text">
-              <b :style="{ color: trustColor(f.trustLevel) }">{{ nameFor(f) }}</b>
-              <small v-if="f.memo" class="fc-memo" :title="'备注：' + f.memo">{{ f.memo }}</small>
-              <small v-if="roomLabelOf(f)" class="fc-loc" @click.stop="openInstance(f.location)" :title="'查看房间信息（同一世界下的不同房间会分别标注）'"><i class="pi pi-map-marker"></i> {{ roomLabelOf(f) }}</small>
-              <small><span class="fc-dot" :style="friendDotStyle(f)"></span>{{ statusText(f) }}<span v-if="locText(f)"> · {{ locText(f) }}</span><i v-if="platformIcon(f.platform)" class="pi fc-plat" :class="platformIcon(f.platform)" :title="platformLabel(f.platform)"></i><template v-if="onlineSince(f)"> · {{ onlineSince(f) }}</template></small>
+          <UiBadge tone="accent" mono>{{ s.list.length }}</UiBadge>
+          <button
+            type="button"
+            class="room-toggle"
+            :aria-expanded="!isCollapsed(s.key)"
+            :aria-label="(isCollapsed(s.key) ? '展开' : '折叠') + s.title"
+            :title="isCollapsed(s.key) ? '展开' : '折叠'"
+            @click="onToggleGroup(s.key)"
+          >
+            <i class="pi" :class="isCollapsed(s.key) ? 'pi-chevron-down' : 'pi-chevron-up'" aria-hidden="true"></i>
+          </button>
+        </header>
+
+        <div v-if="!isCollapsed(s.key)" class="ui-grid-cards fr-grid">
+          <article
+            v-for="f in s.list"
+            :key="f.userId"
+            class="friend-card"
+            v-clickable="() => openUser(f.userId)"
+          >
+            <UiAvatar
+              :src="avatarOf(f)"
+              :name="nameFor(f)"
+              :status="f.isOnline ? f.status : ''"
+              :online="f.isOnline"
+            />
+            <div class="fc-body">
+              <b
+                class="fc-name"
+                :style="{ color: trustColor(f.trustLevel) }"
+                :title="trustTitle(f)"
+              >{{ nameFor(f) }}</b>
+              <small v-if="f.memo" class="fc-memo" :title="'备注: ' + f.memo">{{ f.memo }}</small>
+
+              <span
+                v-if="s.kind === 'offline' && f.worldName"
+                class="world-link fc-sub"
+                :title="'打开世界: ' + f.worldName"
+                v-clickable="() => openWorld(f.worldId)"
+              ><i class="pi pi-globe" aria-hidden="true"></i>{{ f.worldName }}</span>
+              <span
+                v-else-if="s.showRoom && roomLabelOf(f)"
+                class="room-chip fc-room"
+                title="查看房间信息（同一世界下的不同房间会分别标注）"
+                v-clickable="() => openInstance(f.location)"
+              ><i class="pi pi-map-marker" aria-hidden="true"></i>{{ roomLabelOf(f) }}</span>
+
+              <span class="fc-meta">
+                <i
+                  v-if="platformIcon(f.platform)"
+                  class="pi fc-plat"
+                  :class="platformIcon(f.platform)"
+                  :title="platformLabel(f.platform)"
+                ></i>
+                <span class="fc-status">{{ statusText(f) }}</span>
+                <span v-if="s.kind === 'sworld' && locText(f)" class="fc-status">{{ locText(f) }}</span>
+                <span v-if="durationOf(f)" class="fc-dur t-num">{{ durationOf(f) }}</span>
+              </span>
             </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- 世界分组 -->
-      <div v-for="(g, gi) in grouped.groups" :key="(g.worldId || g.label) + '#' + gi" class="fg">
-        <div class="fg-head" title="点击折叠/展开" v-clickable="(e) => (toggleGroup('w:' + (g.worldId || g.label)))" >
-          <img v-if="groupIcon(g)" :src="groupIcon(g)" class="fg-thumb" alt="" loading="lazy" />
-          <span>{{ g.label }}</span>
-          <span v-if="g.loc && !g.mixedRooms" class="fg-loc" @click.stop="openInstance(g.locFrom || g.list[0].location)" :title="'查看房间信息'">{{ g.loc }}</span>
-          <span v-if="g.mixedRooms" class="fg-mixed" :title="'该世界下有多个房间，成员分别在不同房间'">（{{ g.roomCount }} 个房间）</span>
-          <span class="fg-count">{{ g.list.length }}</span>
-          <i class="pi fg-arrow" :class="isCollapsed('w:' + (g.worldId || g.label)) ? 'pi-chevron-down' : 'pi-chevron-up'"></i>
-        </div>
-        <div v-if="!isCollapsed('w:' + (g.worldId || g.label))" class="fg-body">
-          <div v-for="f in g.list" :key="f.userId" class="friend-card" v-clickable="(e) => (openUser(f.userId))" >
-            <Avatar :image="avatarOf(f)" shape="circle" :label="avatarLabel(avatarOf(f), f.displayName)" />
-            <div class="fc-text">
-              <b :style="{ color: trustColor(f.trustLevel) }">{{ nameFor(f) }}</b>
-              <small v-if="f.memo" class="fc-memo" :title="'备注：' + f.memo">{{ f.memo }}</small>
-              <small v-if="g.mixedRooms && roomLabelOf(f)" class="fc-loc" @click.stop="openInstance(f.location)" :title="'查看房间信息（同一世界下的不同房间会分别标注）'"><i class="pi pi-map-marker"></i> {{ roomLabelOf(f) }}</small>
-              <small><span class="fc-dot" :style="friendDotStyle(f)"></span>{{ statusText(f) }}<i v-if="platformIcon(f.platform)" class="pi fc-plat" :class="platformIcon(f.platform)" :title="platformLabel(f.platform)"></i><template v-if="onlineSince(f)"> · {{ onlineSince(f) }}</template></small>
+            <div class="fc-actions">
+              <button
+                type="button"
+                class="fc-icon-btn"
+                :class="{ 'is-on': isFav(f) }"
+                :aria-label="(isFav(f) ? '取消收藏 ' : '收藏 ') + nameFor(f)"
+                :title="isFav(f) ? '取消收藏' : '收藏好友'"
+                :aria-pressed="isFav(f)"
+                :disabled="busy.has('fav:' + f.userId)"
+                @click="onToggleFav(f)"
+              >
+                <i class="pi" :class="isFav(f) ? 'pi-star-fill' : 'pi-star'" aria-hidden="true"></i>
+              </button>
+              <button
+                type="button"
+                class="fc-icon-btn"
+                :class="{ 'is-on': isWatched(f) }"
+                :aria-label="(isWatched(f) ? '取消关注 ' : '关注 ') + nameFor(f)"
+                :title="isWatched(f) ? '取消关注' : '加入关注'"
+                :aria-pressed="isWatched(f)"
+                :disabled="busy.has('watch:' + f.userId)"
+                @click="onToggleWatch(f)"
+              >
+                <i class="pi" :class="isWatched(f) ? 'pi-eye' : 'pi-eye-slash'" aria-hidden="true"></i>
+              </button>
             </div>
-          </div>
+          </article>
         </div>
-      </div>
+      </section>
 
-      <!-- 离线 -->
-      <div v-if="grouped.offline.length" class="fg">
-        <div class="fg-head">
-          <span>离线</span>
-          <span class="fg-count">{{ grouped.offline.length }}</span>
-        </div>
-        <div class="fg-body">
-          <div v-for="f in grouped.offline" :key="f.userId" class="friend-card" v-clickable="(e) => (openUser(f.userId))" >
-            <Avatar :image="avatarOf(f)" shape="circle" :label="avatarLabel(avatarOf(f), f.displayName)" />
-            <div class="fc-text">
-              <b :style="{ color: trustColor(f.trustLevel) }">{{ nameFor(f) }}</b>
-              <small v-if="f.memo" class="fc-memo" :title="'备注：' + f.memo">{{ f.memo }}</small>
-              <small v-if="f.worldName" class="fc-loc" @click.stop="openWorld(f.worldId)" :title="'打开世界：' + f.worldName"><i class="pi pi-globe"></i> {{ f.worldName }}</small>
-              <small><span class="fc-dot" :style="friendDotStyle(f)"></span>{{ statusText(f) }}<template v-if="offlineSince(f)"> · {{ offlineSince(f) }}</template></small>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div v-if="!grouped.same.length && !(grouped.sworld && grouped.sworld.length) && !grouped.groups.length && !grouped.offline.length" class="empty">无匹配好友</div>
+      <UiStatePanel v-if="!hasAny" state="empty" icon="pi-filter-slash" :title="emptyText" />
     </template>
   </div>
 </template>
 
 <style scoped>
-.fv-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
-.ft-spacer { flex: 1; }
-/* 搜索框与右侧好友栏搜索统一 32px；几何全写死不随字体加载伸缩 */
-.fv-search {
-  max-width: 240px;
-  width: 100%;
-  height: 32px;
-  min-height: 32px;
-  max-height: 32px;
-  line-height: 1;
-  padding-top: 0;
-  padding-bottom: 0;
-  font-size: 12.5px;
-}
-.fg { margin-bottom: 14px; }
-.fg-thumb {
-  width: 22px;
-  height: 22px;
-  object-fit: cover;
-  border-radius: 5px;
-  flex: none;
-}
-.fg-head {
+.fv-search { flex: 1 1 240px; max-width: 360px; margin-left: auto; min-width: 180px; }
+
+.room-section { display: flex; flex-direction: column; gap: 12px; padding: 0; overflow: hidden; }
+.room-section.is-same { border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
+.room-head {
   display: flex;
   align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text-dim);
-  padding: 5px 8px;
-  margin-bottom: 6px;
-  border-left: 3px solid var(--border);
-  cursor: pointer;
-  user-select: none;
-  border-radius: 4px;
-  transition: background 0.1s, color 0.1s;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-soft);
+  min-width: 0;
 }
-.fg-head:hover { background: var(--surface-2); color: var(--text); }
-.fg-head.accent { color: var(--accent); border-left-color: var(--accent); }
-.fg-arrow { flex: none; font-size: 9px; opacity: 0.7; margin-left: 2px; }
-.fg-count { margin-left: auto; flex: none; font-size: 10.5px; color: var(--text-dim); background: var(--surface-3); padding: 1px 7px; border-radius: 10px; }
-.fg-mixed {
+.room-head.is-collapsed { border-bottom-color: transparent; }
+.room-section > .fr-grid { padding: 0 14px 14px; }
+.room-icon {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--text-2);
+  font-size: 16px;
+}
+.room-icon.tone-ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, var(--surface-3)); }
+.room-icon.tone-info { color: var(--info); background: color-mix(in srgb, var(--info) 12%, var(--surface-3)); }
+.room-titles { flex: 1 1 auto; min-width: 0; }
+.room-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.room-title { font-size: 13.5px; font-weight: 700; color: var(--text); overflow-wrap: anywhere; }
+.room-title.world-link { color: var(--accent-2); }
+.room-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0 8px;
+  height: 20px;
   font-size: 11px;
-  color: var(--text-dim, #8a93a3);
-  white-space: nowrap;
-}
-.fg-loc {
-  font-size: 10.5px;
-  color: var(--text-dim);
+  color: var(--text-2);
   background: var(--surface-3);
   border: 1px solid var(--border);
-  padding: 0 7px;
-  border-radius: 8px;
-  flex: 0 1 auto;
+  border-radius: 999px;
+  cursor: pointer;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 42%;
-  min-width: 0;
 }
-.fg-body { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 6px; }
+.room-chip:hover { border-color: var(--accent); color: var(--text); }
+.room-chip .pi { font-size: 10px; }
+.room-toggle {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.room-toggle:hover { border-color: var(--accent); color: var(--text); }
+.room-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.fr-grid { grid-template-columns: repeat(auto-fill, minmax(216px, 1fr)); gap: 8px; }
 .friend-card {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px;
+  min-width: 0;
+  padding: 9px 10px;
   background: var(--surface);
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
   cursor: pointer;
-  transition: background 0.12s, border-color 0.12s;
+  transition: border-color 0.12s ease, background 0.12s ease;
 }
-.friend-card:hover { background: var(--surface-2); border-color: var(--border); }
-.fc-text { min-width: 0; }
-.fc-text b { display: block; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-text small { color: var(--text-dim); font-size: 11px; display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-memo { display: block; font-size: 10px; color: var(--accent); opacity: 0.85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.fc-loc { display: block; font-size: 10px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; cursor: pointer; }
-.fc-loc:hover { color: var(--accent); }
-.fc-loc i { font-size: 8px; }
-.fc-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; transform: translateY(1px); }
-.fc-plat {
-  flex: none;
-  font-size: 10px;
+.friend-card:hover { background: var(--surface-2); border-color: var(--accent); }
+.friend-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.fc-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.fc-name { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-memo { font-size: 10.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-sub { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; display: inline-flex; }
+.fc-room { align-self: flex-start; height: 18px; font-size: 10.5px; }
+.fc-meta { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; color: var(--text-dim); }
+.fc-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-plat { flex: none; font-size: 10px; cursor: help; }
+.fc-dur { flex: none; color: var(--text-2); }
+.fc-actions { flex: none; display: flex; flex-direction: column; gap: 4px; }
+.fc-icon-btn {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
   color: var(--text-dim);
-  line-height: 1;
-  cursor: help;
+  cursor: pointer;
+  font-size: 12px;
 }
-.fc-plat:hover { color: var(--text); }
-@media (max-width: 899px) {
-  .fg-body { grid-template-columns: 1fr 1fr; }
-  /* 移动端：tab 与搜索框换行，搜索框独占一行全宽（此前被 5 个 tab 挤压到 74px 不可用） */
-  .fv-toolbar { flex-wrap: wrap; row-gap: 8px; }
-  .fv-toolbar .p-selectbutton, .fv-toolbar .p-selectbutton > * { max-width: 100%; }
-  .fv-search { max-width: none; flex: 1 1 100%; order: 3; }
-  /* C1/C2：触屏目标加大 + 字号提升 */
-  .fg-head { padding: 8px 9px; }
-  .fg-head > span:nth-child(2) { font-size: 12.5px; }
-  .friend-card { padding: 10px 11px; }
-  .fc-text b { font-size: 13px; }
-  .fc-text small { font-size: 11.5px; }
-}
+.fc-icon-btn:hover { background: var(--surface-3); color: var(--text); }
+.fc-icon-btn.is-on { color: var(--accent); }
+.fc-icon-btn:disabled { opacity: 0.5; cursor: progress; }
+.fc-icon-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 @media (max-width: 560px) {
-  .fg-body { grid-template-columns: 1fr; }
+  .fr-grid { grid-template-columns: 1fr; }
+  .fv-search { max-width: none; flex-basis: 100%; margin-left: 0; }
 }
 </style>

@@ -31,7 +31,12 @@ function handle401() {
 // 2026-09-22 用户报：登录页（无令牌）仍在请求 /api/dashboard/overview
 // 探针本身要打一个【受鉴权保护】的接口来判断是否需要令牌，但原实现指向的是**重数据接口** overview。
 // 改用 /api/dashboard/me（本就存在、只回当前用户、同样受 auth-guard 保护 ⇒ 无令牌 401）
-const AUTH_PROBE_PATH = '/api/dashboard/me';
+// 2026-11-17 第 108 轮：验证 token 不要打 /api/dashboard/me。
+// 实测（浏览器内）：`fetch(/api/dashboard/me)` 冷缓存时 3931ms —— 因为该端点会
+// 调 `loadMe()`，而 `loadMe` 内部打 VRChat `/auth/user`（限流队列，1-4 秒）。
+// 但它只用来判断「token 有效吗」（200 / 401），完全不需要等那份完整数据。
+// 改用轻量的 /api/dashboard/auth-probe（只回 ok/401，不打外部 API）。
+const AUTH_PROBE_PATH = '/api/dashboard/auth-probe';
 
 export async function probeAuthRequired(timeout = 15000) {
   const r = await fetch(AUTH_PROBE_PATH, { signal: AbortSignal.timeout(timeout) });
@@ -57,36 +62,104 @@ export const authHeaders = () => (getToken() ? { Authorization: 'Bearer ' + getT
 export const sseUrl = (p) => (getToken() ? `${p}${p.includes('?') ? '&' : '?'}token=${encodeURIComponent(getToken())}` : p);
 
 // 统一错误信息：401 = 会话过期/服务未就绪（容器重启后 TOTP 自动登录自愈，稍等刷新即可）
-const errMsg = (r) => (r.status === 401
-  ? '会话过期或服务未就绪（容器重启中会自动恢复，稍后重试）'
-  : 'HTTP ' + r.status);
+// 2026-11-24：其余状态码原来只给「HTTP 500」这种裸码 —— 实测足迹页显示
+// 「加载足迹失败：HTTP 500」，用户既不知道哪一环坏了，也不知道该不该重试。
+// 按状态段给出可理解的说明，同时保留原始码便于对日志。
+const errMsg = (r) => {
+  const code = r.status;
+  if (code === 401) return '会话过期或服务未就绪（容器重启中会自动恢复，稍后重试）';
+  if (code === 403) return '没有权限访问该数据（HTTP 403，可能是登录态失效或该资源不可见）';
+  if (code === 404) return '接口不存在（HTTP 404，可能是版本不匹配，检查服务是否需要更新）';
+  if (code === 408) return '服务端等待请求超时（HTTP 408，稍后重试）';
+  if (code === 429) return '请求太频繁，被服务端限流（HTTP 429，稍等一会儿再试）';
+  if (code >= 500) return '服务端出错（HTTP ' + code + '，请查看服务端日志）';
+  if (code >= 400) return '请求被拒绝（HTTP ' + code + '）';
+  return 'HTTP ' + code;
+};
+
+// 2026-11-24：fetch 自身的失败（连接中断 / DNS 失败 / 超时）抛的是浏览器英文串
+// "Failed to fetch" / "signal timed out"，各视图又会把它拼进中文提示
+// （实测足迹页显示「加载足迹失败：Failed to fetch」）。在**网络层统一翻译一次**，
+// 上层不必逐处判断，用户也不会在中文界面里看到浏览器内部措辞。
+function humanizeFetchError(e) {
+  const msg = String((e && e.message) || e || '');
+  if (/timed?\s*out|TimeoutError/i.test(msg) || (e && e.name === 'TimeoutError')) return '请求超时，服务没有在预期时间内回应';
+  if (/Failed to fetch|NetworkError|Load failed|Network request failed/i.test(msg)) return '网络不可达（连接被中断或服务未启动）';
+  if (/JSON|Unexpected token|Unexpected end/i.test(msg)) return '服务返回的数据格式异常';
+  return msg || '请求失败';
+}
+
+const inflightGets = new Map();
 
 export async function get(p, timeout = 25000) {
-  const r = await fetch(p, { headers: authHeaders(), signal: AbortSignal.timeout(timeout) });
-  if (!r.ok) { if (r.status === 401) handle401(); throw new Error(errMsg(r)); }
-  return r.json();
+  if (inflightGets.has(p)) return inflightGets.get(p);
+  const req = (async () => {
+    let r;
+    try {
+      r = await fetch(p, { headers: authHeaders(), signal: AbortSignal.timeout(timeout) });
+    } catch (e) {
+      throw new Error(humanizeFetchError(e));
+    }
+    if (!r.ok) { if (r.status === 401) handle401(); throw new Error(errMsg(r)); }
+    try {
+      return await r.json();
+    } catch (e) {
+      throw new Error(humanizeFetchError(e));
+    }
+  })().finally(() => {
+    inflightGets.delete(p);
+  });
+  inflightGets.set(p, req);
+  return req;
 }
 
 export async function post(p, body = {}, timeout = 25000) {
-  const r = await fetch(p, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeaders() },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeout),
-  });
+  let r;
+  try {
+    r = await fetch(p, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch (e) {
+    // 与 get 同一套翻译：写操作失败同样不该把 "Failed to fetch" 拼进中文提示。
+    throw new Error(humanizeFetchError(e));
+  }
   if (!r.ok) { if (r.status === 401) handle401(); throw new Error(errMsg(r)); }
-  return r.json();
+  try {
+    return await r.json();
+  } catch (e) {
+    throw new Error(humanizeFetchError(e));
+  }
 }
 
 // 读接口 TTL 缓存（60s）：轮询型/重复加载的视图（动态、好友、概览等）避免重复请求。
 // 写操作（post）后调用 invalidateCache(path) 强制下次刷新。
 const CACHE_TTL = 60_000;
+const MAX_CACHE_ENTRIES = 128;
 const cacheMap = new Map();   // path -> { at, data }
 
 export async function getCached(p, timeout = 25000) {
   const hit = cacheMap.get(p);
-  if (hit && Date.now() - hit.at < CACHE_TTL) return hit.data;
+  if (hit && Date.now() - hit.at < CACHE_TTL) {
+    cacheMap.delete(p);
+    cacheMap.set(p, hit);
+    return hit.data;
+  }
   const data = await get(p, timeout);
+  if (cacheMap.has(p)) cacheMap.delete(p);
+  if (cacheMap.size >= MAX_CACHE_ENTRIES) {
+    const now = Date.now();
+    for (const [k, v] of cacheMap) {
+      if (now - v.at >= CACHE_TTL) cacheMap.delete(k);
+    }
+    while (cacheMap.size >= MAX_CACHE_ENTRIES) {
+      const oldest = cacheMap.keys().next().value;
+      if (oldest === undefined) break;
+      cacheMap.delete(oldest);
+    }
+  }
   cacheMap.set(p, { at: Date.now(), data });
   return data;
 }
