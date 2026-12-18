@@ -127,6 +127,11 @@
     "decline_friend_request",
     "auth_get_status",
     "auth_generate_token",
-    "auth_verify_token"
+    "auth_verify_token",
+    "get_dormant_friends",
+    "find_best_meetup_window",
+    "upsert_friend_reminder",
+    "get_friend_reminders",
+    "delete_friend_reminder"
   ]
 }

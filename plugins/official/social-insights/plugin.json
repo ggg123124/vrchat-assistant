@@ -1,0 +1,7 @@
+{
+  "name": "social-insights",
+  "version": "1.0.0",
+  "description": "社交洞察与朋友提醒：沉睡重要好友发现、多人最佳碰面时间窗、上下文好友备忘与上线提醒（get_dormant_friends / find_best_meetup_window / upsert_friend_reminder / get_friend_reminders / delete_friend_reminder）",
+  "author": "AI Agent",
+  "depends": []
+}

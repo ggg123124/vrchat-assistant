@@ -145,6 +145,11 @@ metadata:
 | `auth_get_status` | **公网鉴权状态查询**（2026-08-25 新增）：查看当前服务的网络监听 IP/Port、Token 保护状态与公网安全就绪度评估 |
 | `auth_generate_token` | **生成安全访问 Token**（2026-08-25 新增）：生成 32 字节高强度密码学随机 Token 并提供 .env 配置片段 |
 | `auth_verify_token` | **校验访问 Token**（2026-08-25 新增）：校验给定 Token 是否与当前生效配置相匹配 |
+| `get_dormant_friends` | **[social-insights 插件] 沉睡重要好友发现**：整合 `get_watchlist` / `get_friend_favorite_groups` / `get_recent_cooplay` 与 `get_online_friends` / `get_online_pattern` / `get_friend_events`，找出超过 `min_inactive_days`（默认 14 天）未见或未同屏的好友，按历史亲密度排序，子工具异常时优雅降级 |
+| `find_best_meetup_window` | **[social-insights 插件] 最佳碰面时间窗**：为 1-5 位好友逐人调用 `get_online_pattern`，按指定 `tz_offset_hours`（默认 8 即 UTC+8）计算工作日/周末与各小时的联合重叠活跃度，返回推荐碰面时段 |
+| `upsert_friend_reminder` | **[social-insights 插件] 写入/更新好友提醒**：在私有表 `plg_social-insights_tasks` 持久化好友上下文备忘（支持 `id`、`user_id`、`display_name`、`world_id`、`note`、`priority`、`status`、`expires_at`） |
+| `get_friend_reminders` | **[social-insights 插件] 查询好友提醒**：按 `user_id` / `status`（`pending`/`done`/`all`）检索；`online_only: true` 时联查 `get_online_friends` 过滤并附带在线好友当前房间/状态上下文 |
+| `delete_friend_reminder` | **[social-insights 插件] 删除好友提醒**：按 `id` 删除单条或传 `clear_completed: true` 清理已完成提醒；声明 `destructive: true`，安全模式下自动禁用 |
 
 调用方式（HTTP SSE JSON-RPC）：
 
@@ -162,7 +167,7 @@ curl -s http://127.0.0.1:8799/mcp -X POST \
 
 被移除的破坏性工具（删除/移除/退出/清除类，完整清单见 `core/safe-mode.js` 的 `DESTRUCTIVE_TOOLS`）：
 
-`remove_friend`（删好友）、`remove_print`（删相册照片）、`remove_gallery_image`（删画廊图片）、`unfavorite_friend`（移除好友收藏）、`unfavorite_world`（移除世界收藏）、`move_friend_group` / `move_world_group`（移动收藏分组）、`clear_favorite_group`（清空收藏分组）、`leave_group`（退群）、`set_group_announcement`（覆盖群公告）、`delete_group_announcement`（删群公告）、`update_group_post`（原地改群帖子）、`delete_group_post`（删群帖子）、`decline_friend_request`（拒好友请求）、`hide_notification`（清除通知）、`remove_from_backlog`（移出待逛）、`remove_from_watchlist`（移出关注）、`x_remove_creator`（移除 X 博主）。
+`remove_friend`（删好友）、`remove_print`（删相册照片）、`remove_gallery_image`（删画廊图片）、`unfavorite_friend`（移除好友收藏）、`unfavorite_world`（移除世界收藏）、`move_friend_group` / `move_world_group`（移动收藏分组）、`clear_favorite_group`（清空收藏分组）、`leave_group`（退群）、`set_group_announcement`（覆盖群公告）、`delete_group_announcement`（删群公告）、`update_group_post`（原地改群帖子）、`delete_group_post`（删群帖子）、`decline_friend_request`（拒好友请求）、`hide_notification`（清除通知）、`remove_from_backlog`（移出待逛）、`remove_from_watchlist`（移出关注）、`x_remove_creator`（移除 X 博主）、`delete_friend_reminder`（删除好友提醒）。
 
 安全模式下这些工具**在 tools/list 中根本不存在**——Agent 不要尝试调用（会收到拦截报错）。查询/推荐/加好友/加收藏/开房等非破坏性写工具不受影响。关闭安全模式：`.env` 中改回 `VRC_MONITOR_SAFE_MODE=false`（或删掉该行）并重启服务。
 
