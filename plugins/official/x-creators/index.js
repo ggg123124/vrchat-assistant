@@ -79,6 +79,7 @@ export default function register(api) {
   api.registerTool({
     name: 'x_remove_creator',
     description: '[配置·X推荐] 移除追踪的 X 博主。',
+    destructive: true,
     inputSchema: {
       type: 'object',
       properties: {

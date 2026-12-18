@@ -119,7 +119,9 @@ if (safeMode) {
     'clear_favorite_group',   // clear_ 不在 §7 前缀；批量删除收藏（插件侧另有 destructive:true 声明）
     'move_world_group',       // move_ 不在 §7 前缀；删旧建新非原子（同上）
     'move_friend_group',      // 同上
-    'x_remove_creator',       // 中段命名 _remove_；移除追踪博主（**只靠本清单兜底**）
+    'set_group_announcement', // set_ 不在 §7 前缀；覆盖 legacy 单公告槽不可逆（插件侧另有 destructive:true 声明）
+    'update_group_post',      // update_ 不在 §7 前缀；原地覆盖群帖子不可逆（同上）
+    'x_remove_creator',       // 中段命名 _remove_；移除追踪博主（插件侧另有 destructive:true 声明）
   ];
   const unrecognized = DESTRUCTIVE_TOOLS.filter(n =>
     !DESTRUCTIVE_TOOL_NAME_PREFIXES.some(p => n.startsWith(p)) && !PREFIX_UNRECOGNIZED_EXCEPTIONS.includes(n)
@@ -129,6 +131,13 @@ if (safeMode) {
   const staleExceptions = PREFIX_UNRECOGNIZED_EXCEPTIONS.filter(n => !DESTRUCTIVE_TOOLS.includes(n));
   assert(staleExceptions.length === 0,
     "例外表里的项已不在 DESTRUCTIVE_TOOLS，请同步移除：" + staleExceptions.join(', '));
+  if (registryMap) {
+    const missingFromAllowlist = [...registryMap.values()]
+      .filter(def => def.destructive === true && !DESTRUCTIVE_TOOLS.includes(def.name))
+      .map(def => def.name);
+    assert(missingFromAllowlist.length === 0,
+      "以下工具声明了 destructive:true 但漏入 core/safe-mode.js DESTRUCTIVE_TOOLS：" + missingFromAllowlist.join(', '));
+  }
 
   // 6.2 纵深防御（tools/call）：破坏性必被拦 + 非破坏性必须放行（双向断言，防再次空转）
   let blockedMsg = '';
