@@ -54,6 +54,25 @@ function makeExtLogRecorder() {
   };
 }
 
+// 宿主代理环境变量隔离（审查 nixi-agent ⚠️）：B2 用例断言精确的 extLog 条数，宿主若设了不可达的
+// VRC_MONITOR_HTTP_PROXY，tryFetchWithProxy 会先记一条「代理失败 → 回退直连」的 fallback 留痕
+// ⇒ entries 多一条：维护者本机 npm test 失败，而 CI（无该变量）全绿。用例内临时摘除并在 finally 原样恢复。
+const PROXY_ENV_KEYS = ['VRC_MONITOR_HTTP_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'];
+function snapshotProxyEnv() {
+  const saved = {};
+  for (const k of PROXY_ENV_KEYS) {
+    if (k in process.env) saved[k] = process.env[k];
+  }
+  return saved;
+}
+function clearProxyEnv() {
+  for (const k of PROXY_ENV_KEYS) delete process.env[k];
+}
+function restoreProxyEnv(saved) {
+  clearProxyEnv();
+  Object.assign(process.env, saved);
+}
+
 // ── B1: events 热重载 dispose() 竞态安全 ──────────────────────────────────
 test('B1: events dispose() 在 runDailyRefresh 等待期间触发后不继续执行或续订孤儿定时器', async () => {
   mock.timers.enable({ apis: ['setTimeout'] });
@@ -125,6 +144,8 @@ test('B1: events dispose() 在 runDailyRefresh 等待期间触发后不继续执
 
 // ── B2: events service 归属与 resolveShortcodeToGroupId 留痕/超时 ──────────
 test('B2: httpGet 按显式 service 记录 RLVRC / 默认 GoogleCalendar', async () => {
+  const savedProxyEnv = snapshotProxyEnv();
+  clearProxyEnv();
   const server = http.createServer((req, res) => {
     if (req.url === '/ok') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -164,6 +185,7 @@ test('B2: httpGet 按显式 service 记录 RLVRC / 默认 GoogleCalendar', async
     assert.equal(entries[2].service, 'GoogleCalendar');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    restoreProxyEnv(savedProxyEnv);
   }
 });
 
