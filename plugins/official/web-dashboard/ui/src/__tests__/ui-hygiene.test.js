@@ -3,6 +3,7 @@
 // token-only <style> blocks, no banned legacy PrimeVue components, view-ready markers, and a11y basics.
 import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -23,6 +24,30 @@ const vueFiles = files.filter((f) => f.endsWith('.vue'));
 const viewFiles = vueFiles.filter((f) => f.includes('/views/'));
 const rel = (f) => f.slice(uiSrc.length + 1);
 const readRaw = (f) => readFileSync(f, 'utf8');
+
+// `git ls-files --eol` 的 i/ 列（索引里存的内容的 eol）→ { 相对 uiSrc 的路径: 'lf' | 'crlf' }；
+// git 不可用时返回 null（退回去读工作区字节）。
+function gitIndexEols(dir) {
+  try {
+    const out = execFileSync('git', ['ls-files', '--eol', '-z', '--', '.'], {
+      cwd: dir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const map = {};
+    for (const rec of out.split('\0')) {
+      if (!rec) continue;
+      const tab = rec.indexOf('\t');
+      if (tab === -1) continue;
+      const idx = rec.slice(0, tab).split(/\s+/).find((t) => t.startsWith('i/'));
+      if (!idx) continue;
+      map[rec.slice(tab + 1).replace(/\\/g, '/')] = idx.slice(2);
+    }
+    return Object.keys(map).length ? map : null;
+  } catch {
+    return null;
+  }
+}
 
 const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/u;
 const BANNED_PRIMEVUE = ['Button', 'Tag', 'Avatar', 'InputText', 'SelectButton', 'Tabs', 'TabList', 'TabPanel', 'Textarea', 'ProgressSpinner'];
@@ -162,7 +187,16 @@ function extractTags(tpl, tagName) {
 
 describe('UI source hygiene', () => {
   it('1) every .vue and non-test .js file uses LF (zero CRLF)', () => {
-    const crlf = files.filter((f) => readRaw(f).includes('\r\n')).map(rel);
+    // 已跟踪文件以 git 索引内容的 eol 为准（i/ 列）：core.autocrlf=true 的 Windows 旧 clone 上，
+    // git pull 不会重写本次未改动的文件 —— 工作区仍留着 CRLF 的旧检出（仓库内容本身是 LF），
+    // 直接读工作区会把「检出痕迹」误判成仓库违规（CI / 新鲜 clone 均全 LF，只有旧 clone 会假红）。
+    // 未入库的新文件（索引里没有）与 git 不可用时，退回读工作区字节。
+    const indexEols = gitIndexEols(uiSrc);
+    const crlf = files.filter((f) => {
+      const idx = indexEols ? indexEols[rel(f)] : undefined;
+      if (idx) return idx === 'crlf';
+      return readRaw(f).includes('\r\n');
+    }).map(rel);
     expect(crlf).toEqual([]);
   });
 
