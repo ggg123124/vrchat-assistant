@@ -45,7 +45,8 @@ function gitIndexEols(dir) {
     }
     return Object.keys(map).length ? map : null;
   } catch {
-    return null;
+    // git 不可用 / 不在仓库内：不提供索引信息（undefined 交由调用方退回读工作区）
+    return undefined;
   }
 }
 
