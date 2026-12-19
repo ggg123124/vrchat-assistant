@@ -82,6 +82,8 @@ describe('跨午夜重算（用户可见缺陷，不只看函数可注入）', (
     expect(src).toMatch(/store\.dayClock = Date\.now\(\)/);
     // 必须是「下一个本地零点」而不是固定间隔轮询
     expect(src).toMatch(/getDate\(\) \+ 1, 0, 0, 1, 0/);
+    // 反向断言：store.js 必须读到足够内容（防路径失效时上面四条 toMatch 全空跑）
+    expect(src.length, 'store.js 内容异常偏少 ⇒ 判据失效').toBeGreaterThan(5000);
   });
 });
 

@@ -8,6 +8,7 @@ export const TYPE_LABELS = {
   notification: '通知', notificationUpdate: '通知更新', friendAdd: '新增好友', friendDelete: '删除好友',
   unknown: '未知事件', contentRefresh: '内容库', groupJoined: '加入群组', groupMemberUpdated: '群组更新',
   groupRoleUpdated: '群组角色更新',
+  boop: '戳一戳', twitchDrop: 'Twitch 掉宝', hypeTrain: 'HypeTrain 奖励', instanceAnnouncement: '实例公告',
   other: '资料变动',
 };
 
@@ -18,7 +19,9 @@ export const TYPE_ICONS = {
   message: 'pi-comment', group: 'pi-users', notification: 'pi-bell', notificationUpdate: 'pi-bell',
   friendAdd: 'pi-user-plus', friendDelete: 'pi-user-minus', unknown: 'pi-question-circle',
   contentRefresh: 'pi-refresh', groupJoined: 'pi-users', groupMemberUpdated: 'pi-users',
-  groupRoleUpdated: 'pi-users', other: 'pi-user',
+  groupRoleUpdated: 'pi-users',
+  boop: 'pi-heart-fill', twitchDrop: 'pi-gift', hypeTrain: 'pi-bolt', instanceAnnouncement: 'pi-megaphone',
+  other: 'pi-user',
 };
 
 export const TYPE_SEVERITIES = {
@@ -29,7 +32,9 @@ export const TYPE_SEVERITIES = {
   friendRequest: 'success', invite: 'info', message: 'secondary', group: 'warn',
   notification: 'secondary', notificationUpdate: 'secondary', friendAdd: 'success',
   friendDelete: 'danger', unknown: 'secondary', contentRefresh: 'info', groupJoined: 'success',
-  groupMemberUpdated: 'warn', groupRoleUpdated: 'warn', other: 'secondary',
+  groupMemberUpdated: 'warn', groupRoleUpdated: 'warn',
+  boop: 'warn', twitchDrop: 'success', hypeTrain: 'warn', instanceAnnouncement: 'info',
+  other: 'secondary',
 };
 
 // 可由服务端按 content_json.type 判定的筛选值（2026-10-07，修「筛选简介加载慢」）。
@@ -86,6 +91,13 @@ export function typeOf(x) {
     if (t === 'invite' || t === 'requestInvite') return 'invite';
     if (t === 'message') return 'message';
     if (String(t).startsWith('group.')) return 'group';
+    // 2026-11-17：生产实测有 4 类通知此前全被判成笼统的「通知」——
+    // boop(14) / twitchdrop.fulfilled / hypetrain.reward / instance.announcement。
+    // 它们各有明确的语义与图标，不该混在同一个标签下。
+    if (t === 'boop') return 'boop';
+    if (t === 'twitchdrop.fulfilled') return 'twitchDrop';
+    if (t === 'hypetrain.reward') return 'hypeTrain';
+    if (t === 'instance.announcement') return 'instanceAnnouncement';
     return 'notification';
   }
   // 通知状态更新：关联到群组通知的归入"群组通知"，否则"通知更新"

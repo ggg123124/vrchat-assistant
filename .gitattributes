@@ -1,0 +1,2 @@
+# Web dashboard UI sources are LF in the working tree on every platform (ui-hygiene test enforces it).
+plugins/official/web-dashboard/ui/src/** text eol=lf

@@ -1,13 +1,11 @@
-// `.uicon` CSS 规则作用域的源码级回归护栏（2026-09-25 建）
+// `.fv-uicon` CSS 规则作用域的源码级回归护栏（适配 FeedView.vue v2 重构）
 //
-// 为什么需要它：FeedView.vue 里 `.world-link { … }` 只要少一个闭合 `}`，紧随其后的
-//   `.uicon { width: 26px; … }` 就会被 CSS 解析成 `.world-link .uicon`（后代选择器）
-//   ⇒ 事件行里的头像**不受 26px 约束、按原始尺寸撑开**（用户报障的「头像突然变成大图」）。
-//   ⚠️ 这个形态在 24 小时内复发过 3 次，而**「花括号配平」不能当判据** ——
-//   少一个 + 别处多一个会互相抵消，两边都是 390/390 照样通过（实测）。
+// 为什么需要它：FeedView.vue 中前置规则（如 `.fv-av-tag { … }`）若漏掉闭合 `}`，
+//   紧随其后的 `.fv-uicon { width: 28px; … }` 会被 CSS 解析成后代选择器，
+//   导致事件行里的头像不受尺寸约束、按原始尺寸撑开。
 //
-// 判据（比配平可靠）：`.uicon` 的规则行必须**不在** `.world-link` 的 `{ … }` 区间内。
-// 被覆盖时（规则被搬回块内、或整块被重写成嵌套形态）npm test 直接变红。
+// 判据：`.fv-uicon` 的规则起始行必须处于顶层作用域（brace depth === 0 且不落在前置规则块内），
+//   全局 `.world-link` 仍在 `style.css` 顶层定义，且 `.fv-uicon` 保留尺寸约束。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -17,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const UI = path.join(HERE, '..', 'plugins', 'official', 'web-dashboard', 'ui', 'src');
 const feed = readFileSync(path.join(UI, 'views', 'FeedView.vue'), 'utf8');
+const styleCss = readFileSync(path.join(UI, 'style.css'), 'utf8');
 const lines = feed.split('\n');
 
 /** 返回「以 selector 开头的那条规则」的 [开始行, 闭合行]（0 基）；找不到返回 null。 */
@@ -28,32 +27,45 @@ function ruleRange(selector) {
   return [start, end];
 }
 
-test('`.uicon` 规则是顶层规则，没有被 `.world-link` 吞成后代选择器', () => {
-  const wl = ruleRange('.world-link {');
-  const ui = ruleRange('.uicon {');
+test('`.fv-uicon` 规则是顶层规则，没有被前置规则或 `@media` 吞成嵌套选择器', () => {
+  assert.match(styleCss, /^\.world-link\s*\{/m, 'style.css 应当存在顶层 .world-link 规则');
 
-  assert.ok(wl, 'FeedView.vue 里应当存在 .world-link 规则（找不到说明模板被大改，需人工确认）');
-  assert.ok(ui, 'FeedView.vue 里应当存在 .uicon 规则（事件行头像的 26px 约束靠它）');
+  const avTag = ruleRange('.fv-av-tag {');
+  const ui = ruleRange('.fv-uicon {');
 
-  const [wlStart, wlEnd] = wl;
+  assert.ok(avTag, 'FeedView.vue 里应当存在 .fv-av-tag 规则');
+  assert.ok(ui, 'FeedView.vue 里应当存在 .fv-uicon 规则（事件行头像的 28px 约束靠它）');
+
+  const [tagStart, tagEnd] = avTag;
   const [uiStart] = ui;
 
   assert.ok(
-    uiStart > wlEnd,
+    uiStart > tagEnd,
     [
-      '`.uicon` 规则被 `.world-link` 的块包住了（CSS 会把它解析成后代选择器）：',
-      `  .world-link { 在第 ${wlStart + 1} 行，闭合 } 在第 ${wlEnd + 1} 行`,
-      `  但 .uicon { 在第 ${uiStart + 1} 行 —— 落在该区间内`,
-      '  修法：把 `.uicon { … }` 那一行整体移到 `.world-link` 的闭合 `}` 之后（不要靠补 `}` —— 配平是假判据）。',
+      '`.fv-uicon` 规则被 `.fv-av-tag` 的块包住了（CSS 会把它解析成后代选择器）：',
+      `  .fv-av-tag { 在第 ${tagStart + 1} 行，闭合 } 在第 ${tagEnd + 1} 行`,
+      `  但 .fv-uicon { 在第 ${uiStart + 1} 行 —— 落在该区间内`,
     ].join('\n'),
   );
+
+  const styleStart = lines.findIndex((l) => l.startsWith('<style'));
+  assert.ok(styleStart >= 0, 'FeedView.vue 应当存在 <style> 块');
+  let depth = 0;
+  for (let i = styleStart + 1; i < uiStart; i += 1) {
+    const line = lines[i].replace(/\/\*.*?\*\//g, '');
+    for (const ch of line) {
+      if (ch === '{') depth += 1;
+      else if (ch === '}') depth -= 1;
+    }
+  }
+  assert.equal(depth, 0, `.fv-uicon { 之前 <style> 花括号深度应为 0（当前为 ${depth}）`);
 });
 
-test('`.uicon` 规则保留 26px 尺寸约束（防误删）', () => {
-  const ui = ruleRange('.uicon {');
-  assert.ok(ui, '.uicon 规则必须存在');
-  const rule = lines[ui[0]];
-  assert.match(rule, /width:\s*26px/);
-  assert.match(rule, /height:\s*26px/);
-  assert.match(rule, /object-fit:\s*cover/);
+test('`.fv-uicon` 规则保留 28px 尺寸约束（防误删）', () => {
+  const ui = ruleRange('.fv-uicon {');
+  assert.ok(ui, '.fv-uicon 规则必须存在');
+  const block = lines.slice(ui[0], ui[1] + 1).join('\n');
+  assert.match(block, /width:\s*28px/);
+  assert.match(block, /height:\s*28px/);
+  assert.match(block, /object-fit:\s*cover/);
 });

@@ -1,7 +1,10 @@
 // 响应式数据层（移植旧 core.js 模式：快/慢路径拆分 + 30s 轮询 + SSE + hash 视图同步）
 import { reactive } from 'vue';
+import { cleanList } from './utils/listShapes.js';
 import { get, post, openSse, getToken } from './api.js';   // 2026-09-22：补 getToken 导入 —— 启动守卫里用了它却没导入 ⇒ ReferenceError 被 catch 吞掉 ⇒ authed 恒 false ⇒ 一个请求都不发（表现与后端挂了完全一样）✗
 import { serverUpdateTypes } from './constants/event-types.js';
+// 2026-11-17 第 116 轮：copyText 需要给用户反馈（原来三处失败全静默）
+import { toast } from './toast.js';
 
 // 类型筛选的服务端参数（2026-10-07）：选中的全是「资料变更子类型」时才下发 updateTypes。
 // 否则（如"位置变动"或混选）保持原行为——服务端表达不了，继续客户端过滤。
@@ -22,6 +25,8 @@ function parseEvents(d) {
     list = list.events;
   }
   if (!Array.isArray(list)) list = [];
+  // 2026-11-24：事件数组同样可能含 null / 非对象元素（实测 events:[null] 会让动态页崩溃）
+  list = cleanList(list);
   return { events: list, total: total || list.length };
 }
 
@@ -50,6 +55,9 @@ export const store = reactive({
   feedTotal: 0,  // 数据库事件总数（右上角"已加载/总数"）
   eventsRange: { min: null, max: null },  // 动态数据时间范围（日历筛选可选范围）
   feedLoading: false,
+  feedMoreError: '',
+  feedScanCapped: false,
+  feedScannedCount: 0,
   // 加载失败横幅文案（空串=无错误）。Vue 3 下未声明属性赋值**也会**触发更新（实测 3.5.41），
   // 声明在此属可维护性（字段全量集中、避免拼写错误静默建新字段），不是修 bug。
   loadError: '',
@@ -82,7 +90,11 @@ export const store = reactive({
   groupModal: null,
   instanceModal: null,
 
-  vrcStatus: null,
+  // 2026-11-17 第 158 轮：删除 vrcStatus 死字段。
+  // overview 从不返回 vrcStatus / status（实测 keys = auth/ws/friendState/db/plugins/safeMode/uptime）
+  // ⇒ 下面两处赋值永不生效；新 UI 模板也从未显示它（旧版曾显示 `VRC {{vrcStatus}}`）。
+  // 若将来要恢复「VRChat 服务状态」显示，需先确认 /api/dashboard/vrc-status 可达
+  // （本环境实测 fetch failed，status.vrchat.com 不可达）。
   notifyEnabled: false,    // 浏览器通知提醒（好友请求/邀请等，localStorage 记忆）
   safeMode: false,       // 安全模式（VRC_MONITOR_SAFE_MODE）——页脚 🔒 徽标
   uptime: 0,             // 服务运行时长（秒，overview.uptime）——页脚显示
@@ -91,14 +103,28 @@ export const store = reactive({
   wsStatus: '—',
   dbStatus: '—',
 
-  statusPresets: [
-    { v: 'active', l: '在线' },
-    { v: 'join me', l: '欢迎加入' },
-    { v: 'ask me', l: '忙碌' },
-    { v: 'busy', l: '请勿打扰' },
-  ],
-  statusDesc: '',
+  // 2026-11-17 第 159 轮：删掉 statusPresets / statusDesc。
+  // 它们是**重复定义**：RightBar.vue 有自己的同名选项表（第 13-16 行）与本地 desc ref，
+  // 且两者从未被 store.xxx 引用（全仓 grep 0 处）⇒ 死数据。
+  // 注意：两处的状态清单内容完全一致，但**顺序不同**（这里 active 在前、RightBar 里 join me 在前）
+  // ⇒ 若将来有人误用 store 这份，界面选项顺序会与现状不符。删掉可消除这个陷阱。
 });
+
+// 2026-11-17 第 106 轮：只读调试出口（默认关闭，加 ?debug=1 才挂）。
+// 起因：第 104/105 两轮改渲染层都失败，共同原因是我读不到运行时 store 状态，
+// 只能凭「看起来该这样」动手 —— 结果一个白屏、一个加载卡死。
+// store 内不含 token（token 由 api.js 从 sessionStorage 管），因此暴露只读快照无泄露风险。
+if (typeof window !== 'undefined' && (/[?&]debug=1(&|$)/.test(window.location.search) || /[#&]debug=1(&|$)/.test(window.location.hash))) {
+  window.__vrcStore = store;
+  // 便捷读取：一屏看不到的关键字段
+  window.__vrcDiag = () => ({
+    feedEvents: store.feedEvents.length, feedHasMore: store.feedHasMore,
+    feedLoading: store.feedLoading, feedLoadingMore: store.feedLoadingMore,
+    feedTotal: store.feedTotal, feedFilter: store.feedFilter.length,
+    friends: store.friends.length, view: store.view,
+  });
+}
+
 
 const viewMap = {
   feed: '动态', friends: '好友', tracked: '非好友追踪', favorites: '收藏', logs: '日志', players: '玩家',
@@ -108,14 +134,25 @@ const viewMap = {
   moderation: '屏蔽', tools: '工具', search: '搜索', open: '直接打开',
 };
 
+// AI Agent: 同步切换视图并更新 URL hash 与页面标题（KeepAlive 无 out-in 过渡锁死问题，无需节流）。
 export function setView(view) {
   store.view = view;
   store.navOpen = false;
+  closeQuickSearchIfOpen();
   const q = new URLSearchParams();
   q.set('view', view);
-  if (store.feedFilter && store.feedFilter.length) q.set('filter', store.feedFilter.join(','));
-  if (store.feedOnlyFav) q.set('fav', '1');
-  history.replaceState(null, '', location.pathname + location.search + '#' + q.toString());
+  // 2026-11-17 第 134 轮：filter / fav 只在「动态」视图下写进 URL。
+  // 原实现对任何视图都写 ⇒ 出现 `#view=worlds&filter=location,online&fav=1` 这种误导性 URL
+  // （filter 对 worlds 完全无效）。实测复现：切到 worlds 后 hash 仍带 filter。
+  // 注意：**store.feedFilter 本身仍是全局的**（用户从 worlds 回 feed 要保留上次筛选，这是期望行为），
+  // 只是不再把无关参数塞进非 feed 视图的 URL。
+  if (view === 'feed') {
+    if (store.feedFilter && store.feedFilter.length) q.set('filter', store.feedFilter.join(','));
+    if (store.feedOnlyFav) q.set('fav', '1');
+  }
+  // 2026-11-17：浏览器里 history 必然存在；测试/非浏览器宿主里可能没有 ⇒
+  // 用可选链兜底，避免「视图切换」这种核心路径在非浏览器环境抛错（原来被逐步兜底吃掉只留日志噪音）。
+  globalThis.history?.replaceState?.(null, '', location.pathname + location.search + '#' + q.toString());
   document.title = 'VRChat Assistant · ' + (viewMap[view] || 'VRChat Assistant');
 }
 
@@ -133,7 +170,7 @@ function closeMobileDrawers() {
 // → 关 WorldDialog 还原并清空 → 关 UserDialog 时槽已空 ⇒ 焦点掉到 body，正是本功能想修的现象。
 const __focusStack = [];
 export function activeFocusStackDepth() { return __focusStack.length; }
-function rememberFocusForModal() {
+export function rememberFocusForModal() {
   // catch 里不压栈：frontend-catch-guard 的规则是「失败不得被写成正常值」，
   // 而「读不到 activeElement」本身就是拿不到来源 ⇒ 不压栈，让 restore 自然早退。
   try { __focusStack.push(document.activeElement || null); } catch { /* 无来源可还原 */ }
@@ -147,6 +184,19 @@ export function restoreFocusAfterModal() {
       try { el.focus({ preventScroll: true }); return; } catch { /* 不可聚焦：继续下一层 */ }
     }
   }
+}
+
+export function openQuickSearch() {
+  rememberFocusForModal();
+  store.quickSearchOpen = true;
+}
+// 切换视图时，若快速搜索还开着就关掉 —— 但必须走 close 路径，
+// 否则焦点栈里会留下一条永不归还的记录（下次关别的弹窗时错还到这个来源）。
+export function closeQuickSearchIfOpen() {
+  if (store.quickSearchOpen) closeQuickSearch();
+}
+export function closeQuickSearch() {
+  store.quickSearchOpen = false;
 }
 
 export function openUser(u) {
@@ -205,18 +255,43 @@ export const openPreview = (url) => {
   store.previewUrl = url;
 };
 
-export function copyText(t) {
-  if (!t) return;
+// 2026-11-17 第 116 轮：加用户反馈。
+// 原来三处失败全部静默：
+//   ① `if (!t) return;`                  —— 空值什么都不说
+//   ② `.catch(() => {})`                 —— clipboard API 失败静默
+//   ③ `catch {}` on execCommand          —— 降级路径失败静默
+// 而全仓 22 处调用**没有一处**在之后 toast ⇒ 用户点「复制 ID」后，
+// 如果复制失败（无 HTTPS、权限被拒、非安全上下文），他以为复制了，粘贴出来是旧内容。
+// 改为：内部统一 toast，调用点无需改动。
+// 2026-11-24：加可选成功文案。原来四个调用方（玩家链接 / 公告 / 收藏清单 /
+// 群组链接）在 copyText 之后又自己 toast('…已复制', 'success') —— 复制失败时
+// copyText 已经弹了「复制失败：…」，调用方紧跟着再弹「XX 已复制」，
+// 用户同时看到两条相反的提示。现在文案在同一条路径上给出，成败只会有一个。
+export function copyText(t, okMsg) {
+  const okText = okMsg || '已复制';
+  const fail = (why) => {
+    try { toast('复制失败：' + why, 'error'); } catch { /* toast 不可用时静默 */ }
+    return false;
+  };
+  if (!t) return fail('内容为空');
   if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(t).catch(() => {});
-  } else {
-    const ta = document.createElement('textarea');
-    ta.value = t;
-    document.body.appendChild(ta);
-    ta.select();
-    try { document.execCommand('copy'); } catch {}
-    ta.remove();
+    navigator.clipboard.writeText(t).then(() => {
+      try { toast(okText, 'success'); } catch { /* 忽略 */ }
+    }).catch((e) => fail((e && e.message) || '浏览器拒绝访问剪贴板（需 HTTPS 或已授权）'));
+    return true;   // 异步结果由 toast 呈现
   }
+  const ta = document.createElement('textarea');
+  ta.value = t;
+  ta.style.position = 'fixed';   // 避免滚动跳动
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch { ok = false; }
+  ta.remove();
+  if (!ok) return fail('当前环境不支持剪贴板');
+  try { toast(okText, 'success'); } catch { /* 忽略 */ }
+  return true;
 }
 
 export async function applyStatus(status, desc = '') {
@@ -276,7 +351,7 @@ export async function loadAnnNewFlag() {
 export async function loadNotifCount() {
   try {
     const r = await get('/api/dashboard/notifications/count');
-    store.notifCount = (r && r.count) || 0;
+    if (r && !r.error && typeof r.count === 'number') store.notifCount = r.count;
   } catch {
     /* 计数加载失败静默（保留旧值） */
   }
@@ -304,20 +379,28 @@ export async function toggleWatch(userId, displayName = '') {
   if (!userId) return '无效用户';
   const on = store.watchlistIds.has(userId);
   try {
+    // 2026-11-17 第 143 轮：判据必须「先看 error，再要求显式 success」。
+    // 原写法 `r.success !== false` 有个致命盲点：安全模式拦截时后端返回
+    //   HTTP 200 + { error: '🔒 安全模式已启用…' }  ← **没有 success 字段**
+    // ⇒ `undefined !== false` = true ⇒ 判为成功 ⇒ 本地移除 + 弹「已取消关注」
+    // ⇒ **界面说成功了，服务端根本没删**。刷新后它又回来了（实测复现）。
+    // 现在的判据：有 error ⇒ 失败；否则必须 success === true 才算成功。
     if (on) {
       const r = await post('/api/dashboard/watchlist/remove', { userId });
-      if (r && r.success !== false) {
+      if (r && r.error) return String(r.error);
+      if (r && r.success === true) {
         store.watchlistIds = new Set([...store.watchlistIds].filter((x) => x !== userId));
         return '已取消关注';
       }
-      return (r && r.error) || '取消失败';
+      return '取消失败（服务端未确认）';
     }
     const r = await post('/api/dashboard/watchlist', { userId, displayName });
-    if (r && r.success !== false) {
+    if (r && r.error) return String(r.error);
+    if (r && r.success === true) {
       store.watchlistIds = new Set([...store.watchlistIds, userId]);
       return '已关注';
     }
-    return (r && r.error) || '关注失败';
+    return '关注失败（服务端未确认）';
   } catch (e) {
     return '关注操作失败：' + (e.message || e);
   }
@@ -443,11 +526,16 @@ export async function load(quiet = false) {
       store.safeMode = !!o.safeMode;
       store.uptime = o.uptime || 0;
       store.dbStatus = o.db ? (o.db.events || 0) : 0;
-      if (o.vrcStatus) store.vrcStatus = o.vrcStatus;
-      else if (o.status && o.status.indicator) store.vrcStatus = o.status.indicator;
+      // （vrcStatus 赋值已删 —— overview 不提供该字段，见上方字段声明处的说明）
     }
     store.loadError = feedOk ? '' : (okAny ? '动态流加载失败（其余数据正常）' : '本轮请求全部失败（网络或服务不可达）');   // 关键请求成功才清；文案不带前缀（模板已拼「加载失败：」）
-    store.friends = (f && f.friends) || (Array.isArray(f) ? f : store.friends);
+    // 2026-11-24：只接受「对象数组」。实测后端返回 friends:[null,1,'a'] 时，
+    // 视图读 f.isOnline 会抛 Cannot read properties of null，整个页面被错误边界顶掉。
+    // 后端不该返回这种数据，但接口变更/代理出错/旧版本都可能给脏数组 —— 入口处过滤掉。
+    const rawFriends = (f && f.friends) || (Array.isArray(f) ? f : store.friends);
+    store.friends = Array.isArray(rawFriends)
+      ? rawFriends.filter((x) => x && typeof x === 'object' && !Array.isArray(x))
+      : store.friends;
     // 评审（阻断）其二：关键请求失败时不得用空值覆盖旧数据（否则「暂无动态」且无提示）
     if (feedOk && (!Array.isArray(store.feedEvents) || store.feedEvents.length <= 50)) {
       store.feedEvents = parsed.events;
@@ -467,20 +555,38 @@ export async function load(quiet = false) {
       eventsRange: store.eventsRange,
     });
 
+    // 2026-11-17 第 109 轮：拆成两组。
+    // 实测 `/api/dashboard/me` 冷缓存 11.1s（loadMe → VRChat /auth/user 限流队列），
+    // 而 `syncRightGroups()` 在同一个 .then 里 ⇒ 右栏要等 11 秒才渲染。
+    // favorites / nicknames 都快（1-2ms），与 me 无依赖，不该被它拖住。
     Promise.allSettled([
       get('/api/dashboard/favorites?type=friends'),
       get('/api/dashboard/nicknames-all'),
-      get('/api/dashboard/me'),
-    ]).then(([fv, nk, me]) => {
+    ]).then(([fv, nk]) => {
       loadCoPlay();
-      store.favFriendIds = new Set(((fv && fv.value && fv.value.favorites) || []).map((x) => x.userId));
-      store.nicknameMap = {};
-      for (const n of ((nk && nk.value && nk.value.nicknames) || [])) {
-        store.nicknameMap[n.user_id || n.userId] = n.nickname || n.displayName || '';
+      // 2026-11-17 第 126 轮：必须判 status。
+      // 原写法 `fv && fv.value && ...` 在 status='rejected' 时 fv.value 是 undefined
+      // ⇒ `(undefined && ...) || []` = [] ⇒ favFriendIds 被清空 ⇒ 右栏星标全消失，
+      // 且 nicknameMap 也被清空 ⇒ 昵称回退原名。只有下一次刷新才恢复。
+      // 注意：不能改成 `if (fv && fv.value)` —— 那个条件在 rejected 时同样不成立，
+      // 看起来「修好了」但只是把「清空」换成「跳过」，语义正确性依赖于巧合。
+      // 显式判 status 才是自证的写法。
+      if (fv && fv.status === 'fulfilled' && fv.value) {
+        store.favFriendIds = new Set(((fv.value.favorites) || []).map((x) => x.userId));
       }
-      store.me = (me && me.value && !me.value.error) ? me.value : null;
-      syncRightGroups();
+      if (nk && nk.status === 'fulfilled' && nk.value) {
+        store.nicknameMap = {};
+        for (const n of (nk.value.nicknames || [])) {
+          store.nicknameMap[n.user_id || n.userId] = n.nickname || n.displayName || '';
+        }
+      }
+      syncRightGroups();   // 不等 me
     });
+    // me 单独走：拿到后只需要重算一次右栏（不阻塞上面的渲染）
+    get('/api/dashboard/me').then((me) => {
+      store.me = (me && !me.error) ? me : null;
+      syncRightGroups();
+    }).catch(() => { /* me 失败不影响其余数据；右栏用旧值 */ });
   } catch (err) {
     console.warn('Dashboard load error:', err);
   } finally {
@@ -499,54 +605,109 @@ async function loadCoPlay() {
   } catch { /* 右侧栏附属数据，失败静默保留旧值 */ }
 }
 
+const FEED_PAGE = 50;
+let feedLoadSeq = 0;
+
+// AI Agent: 取消当前进行中的动态扫描/重置，递增序列号使滞后响应失效并复位加载态。
+export function cancelFeedLoad() {
+  feedLoadSeq += 1;
+  store.feedLoading = false;
+  store.feedLoadingMore = false;
+}
+
 // 切换筛选时重置列表：只保留当前筛选下的最新数据，避免"为凑数加载"的无关事件堆积
 // （否则切回"所有"会一次性渲染几百条 → 卡顿）
 export async function resetFeed() {
+  feedLoadSeq += 1;
+  const mySeq = feedLoadSeq;
   store.feedEvents = [];
   store.feedHasMore = true;
   store.feedLoading = true;  // 筛选切换期间显示加载态，不再闪"暂无动态"
+  store.feedLoadingMore = false;
+  store.feedScanCapped = false;
+  store.feedScannedCount = 0;
+  store.feedMoreError = '';
   try {
-    const parsed = parseEvents(await get(`/api/dashboard/events?limit=50&dateFrom=${encodeURIComponent(store.feedDateFrom || '')}&dateTo=${encodeURIComponent(store.feedDateTo || '')}${feedUpdateTypesParam()}`));
+    const parsed = parseEvents(await get(`/api/dashboard/events?limit=${FEED_PAGE}&dateFrom=${encodeURIComponent(store.feedDateFrom || '')}&dateTo=${encodeURIComponent(store.feedDateTo || '')}${feedUpdateTypesParam()}`));
+    if (mySeq !== feedLoadSeq) return;
     store.feedEvents = parsed.events;
+    store.feedScannedCount = store.feedEvents.length;
     store.feedTotal = parsed.total || store.feedTotal;
-    store.feedHasMore = parsed.events.length >= 50;
+    store.feedHasMore = parsed.events.length >= FEED_PAGE;
+    store.loadError = '';
   } catch (err) {
+    if (mySeq !== feedLoadSeq) return;
     // 2026-09-22 彻查（同类第 3 处）：筛选切换时请求失败也不能当成「没有更多」✗；
     // 交给全局失败横幅显示原因，feedHasMore 保持原值（旧列表仍在，不谎报到底）。
     store.loadError = (err && err.message) ? err.message : '网络或服务不可达';
   } finally {
-    store.feedLoading = false;
+    if (mySeq === feedLoadSeq) store.feedLoading = false;
   }
 }
 
-// 持续加载：在筛选条件下凑够 target 条匹配才停（除非数据库已到底）。
-// countMatch(list) 由调用方提供（返回当前筛选下的匹配条数）；不提供则一次加载一批。
-export async function loadMoreFeed({ target = 50, countMatch = null } = {}) {
-  if (store.feedLoadingMore) return;
+// AI Agent: 持续加载（在筛选条件下凑够 target 条匹配，受 maxBatches 与 maxTotalEvents 上限保护，防止前端假死/请求风暴）。
+// countMatch() 由调用方提供（返回当前筛选下的匹配条数）；不提供则一次加载一批。
+export async function loadMoreFeed(opts = {}) {
+  if (store.feedLoading || store.feedLoadingMore || !store.feedHasMore) return;
+  const mySeq = feedLoadSeq;
   store.feedLoadingMore = true;
+  store.feedMoreError = '';
+  const target = opts.target;
+  const countMatch = typeof opts.countMatch === 'function' ? opts.countMatch : null;
+  const maxBatches = Number.isFinite(opts.maxBatches) && opts.maxBatches > 0 ? opts.maxBatches : 6;
+  const maxTotal = opts.manual
+    ? store.feedEvents.length + maxBatches * FEED_PAGE
+    : (Number.isFinite(opts.maxTotalEvents) ? opts.maxTotalEvents : 600);
+  let batches = 0;
   try {
-    while (store.feedHasMore) {
+    while (store.feedHasMore && batches < maxBatches && store.feedEvents.length < maxTotal) {
+      if (mySeq !== feedLoadSeq) return;
       const offset = store.feedEvents.length;
-      const d = parseEvents(await get(`/api/dashboard/events?limit=50&offset=${offset}&dateFrom=${encodeURIComponent(store.feedDateFrom || '')}&dateTo=${encodeURIComponent(store.feedDateTo || '')}${feedUpdateTypesParam()}`));
+      const d = parseEvents(await get(`/api/dashboard/events?limit=${FEED_PAGE}&offset=${offset}&dateFrom=${encodeURIComponent(store.feedDateFrom || '')}&dateTo=${encodeURIComponent(store.feedDateTo || '')}${feedUpdateTypesParam()}`));
+      if (mySeq !== feedLoadSeq) return;
       store.feedTotal = d.total || store.feedTotal;
       const more = d.events;
       if (!more.length) {
         store.feedHasMore = false;
         break;
       }
-      store.feedEvents = [...store.feedEvents, ...more];
+      store.feedEvents.push(...more);
+      store.feedScannedCount = store.feedEvents.length;
       store.loadError = '';   // 同上：分页成功也清空 ✓
-      store.feedHasMore = more.length >= 50;
+      store.feedMoreError = '';
+      store.feedHasMore = more.length >= FEED_PAGE;
+      batches += 1;
       // 匹配数达标（或没有匹配判定=普通分页一次一批）→ 停；否则继续向前加载
-      if (!countMatch) break;
-      if (countMatch() >= target) break;
-      if (!store.feedHasMore) break;
+      if (target && countMatch && countMatch() >= target) {
+        store.feedScanCapped = false;
+        break;
+      }
+      if (!target && batches >= 1) break;
+    }
+    if (mySeq === feedLoadSeq) {
+      if (
+        store.feedHasMore
+        && target
+        && countMatch
+        && countMatch() < target
+        && (batches >= maxBatches || store.feedEvents.length >= maxTotal)
+      ) {
+        store.feedScanCapped = true;
+      } else {
+        store.feedScanCapped = false;
+      }
     }
   } catch (err) {
+    if (mySeq !== feedLoadSeq) return;
     // 2026-09-22：失败不得伪装成「没有更多了」✗ —— 保持 feedHasMore 原值，把失败交给全局横幅 + 重试 ✓
-    store.loadError = (err && err.message) ? err.message : '加载更多失败（网络或服务不可达）';
+    const msg = (err && err.message) ? err.message : '加载更多失败（网络或服务不可达）';
+    store.loadError = msg;
+    store.feedMoreError = msg;
   } finally {
-    store.feedLoadingMore = false;
+    if (mySeq === feedLoadSeq) {
+      store.feedLoadingMore = false;
+      store.feedLoading = false;
+    }
   }
 }
 
@@ -592,7 +753,11 @@ function mergeFeedEvents(latest) {
     seen.add(k);
     merged.push(ev);
   }
-  store.feedEvents = merged;
+  // 上限保护（2026-11-17）：SSE 每来一条新事件都会走这里，而「本地已有尾部」会被
+  // 无条件并回来 ⇒ 长时间开着面板（实测用户会挂一整天）数组只增不减，渲染成本随之线性上升。
+  // 截到前 FEED_MAX 条：屏幕上本来就只显示这么多，「加载更多」会重新拉取更早的历史。
+  const FEED_MAX = 600;
+  store.feedEvents = merged.length > FEED_MAX ? merged.slice(0, FEED_MAX) : merged;
   // 清理裸 DTO 重复：富化版（带 eventId）已存在时，移除同 userId+type+时间窗（±2s）的无 id 副本
   const bare = store.feedEvents.filter((x) => !x.eventId);
   if (!bare.length) return;
@@ -792,10 +957,15 @@ function initKeyboard() {
   window.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      store.quickSearchOpen = !store.quickSearchOpen;
+      // 2026-11-24：改用成对的 open/close —— 打开时压栈记来源，关闭后由组件归还焦点。
+      // 原先直接翻转布尔值，归还全靠 PrimeVue 的偶然行为，与其余弹窗不一致。
+      if (store.quickSearchOpen) closeQuickSearch(); else openQuickSearch();
       return;
     }
-    // Alt/Ctrl + 数字 切换视图（输入框中不响应）
+    // Alt + 数字 切换视图（输入框中不响应）
+    // 2026-11-17 第 188 轮：此前注释声称两种修饰键都可用，但下行只判 e.altKey —— 注释错了。
+    // 实测 Ctrl+1 / Cmd+1 在本应用里**不切换视图**（浏览器会拿去切标签页，这是对的，别抢）。
+    // 若将来要支持 Ctrl+数字，需同时改实现与注释。
     if (e.altKey && /^[1-9]$/.test(e.key) && !isTyping(e.target)) {
       e.preventDefault();
       const v = VIEW_HOTKEYS[Number(e.key) - 1];
@@ -814,7 +984,7 @@ function initKeyboard() {
     }
     if (e.key === 'Escape') {
       // 关闭后归还焦点（2026-11-02）：否则键盘用户只能从 <body> 重新 Tab 回来
-      if (store.quickSearchOpen) { store.quickSearchOpen = false; return; }
+      if (store.quickSearchOpen) { closeQuickSearch(); return; }
       if (store.userModal) { store.userModal = null; restoreFocusAfterModal(); return; }
       if (store.worldModal) { store.worldModal = null; restoreFocusAfterModal(); return; }
       if (store.avatarModal) { store.avatarModal = null; restoreFocusAfterModal(); return; }
@@ -850,11 +1020,26 @@ export function startDashboard() {
   // —— 数据面：未登录不请求、不连 SSE、不轮询；探针判定后由 App 再调一次即可启动 ——
   if (!__dataStarted && authed) {
     __dataStarted = true;
+    // 2026-11-17 第 108 轮：首屏请求分层。
+    // 实测冷缓存下同时发 5 个数据请求（+ load 内的 bootstrap），其中：
+    //   load             核心数据，必须最先
+    //   loadNotifCount   只是一个徽标数字，冷启动 4.7s（打 VRChat 限流队列）
+    //   loadTracked      tracked?limit=500，555ms，只在追踪页用
+    //   loadWatchlist    watchlist，244ms，动态筛选用
+    //   loadAnnNewFlag   group-announcements-all，556ms，只为一个「新」字标记
+    // 后四个都不阻塞首屏内容，改为**首屏数据到达后**再发，减少同时占用的连接数。
     step('load', () => load());
-    step('loadWatchlist', () => loadWatchlist());
-    step('loadTracked', () => loadTracked());
-    step('loadNotifCount', () => loadNotifCount());
-    step('loadAnnNewFlag', () => loadAnnNewFlag());
+    step('loadDeferred', () => {
+      const run = () => {
+        step('loadWatchlist', () => loadWatchlist());
+        step('loadTracked', () => loadTracked());
+        step('loadNotifCount', () => loadNotifCount());
+        step('loadAnnNewFlag', () => loadAnnNewFlag());
+      };
+      // requestIdleCallback 优先（浏览器空闲时跑）；Safari 不支持则 800ms 后跑
+      if (typeof requestIdleCallback === 'function') requestIdleCallback(run, { timeout: 2000 });
+      else setTimeout(run, 800);
+    });
     step('startSse', () => startSse());   // 与数据加载同处守卫（原 SSE 没进守卫 ⇒ 一连上就触发 load() ⇒ 登录页 overview 401）
     step('poll', () => setInterval(() => load(true), 120000));   // 全量校准：120s 一次（未登录不轮询）
     step('dayClock', () => scheduleDayClock());   // 跨午夜重算日期分组标签（复审 💡2）

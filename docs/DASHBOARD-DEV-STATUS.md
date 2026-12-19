@@ -1,7 +1,394 @@
 # Dashboard 开发状态档案
 
 > 由 filesystem-context 技能（Plan Persistence 模式）维护。跨会话/上下文压缩后先读本文件恢复状态。
-> 最后更新：2026-10-07
+> 最后更新：2026-12-18
+
+## 2026-12-18 Web Dashboard v2 Ground-Up Rewrite（前端完整重写）
+
+围绕 `plugins/official/web-dashboard/ui/src/` 完成前端 v2 全面架构重写，剥离 PrimeVue 表单/布局组件重度覆盖与遗留 DOM-正则脚本测试，重构为自洽设计系统、共享原语层、三栏空间驾驶舱与现代跨平台组件测试矩阵：
+
+- **设计系统与双主题底座（`src/style.css`）**：建立纯黑碳黑（`--bg: #070709`）与纯白浅色（`--bg: #f5f5f7`）双主题分离令牌及 WCAG AA（`>= 4.5:1`）文本/语义/信任等级对比度（同步校直 `--info`、`--status-joinme`、`--trust-basic` 与 `--trust-vip`）；固化单调断点（`<= 1280px` 收起右栏至抽屉、`<= 860px` 切换底栏导航）；将 PrimeVue 样式收敛为仅覆盖浮层（`Dialog`、`Drawer`、`Popover`、`Toast`、`ConfirmDialog`、`DatePicker`）。
+- **10 个共享 Vue 3 组件原语（`src/components/ui/`）**：新增 `UiButton`、`UiSegmented`、`UiChipGroup`、`UiSearchInput`、`UiPageHeader`、`UiAvatar`、`UiBadge`、`UiStatePanel`、`UiFactList`、`UiStatCard` 并在 `src/main.js` 全局注册，统一按钮层级、键盘分段切换、代理头像降级与可复制信息网格。
+- **三栏空间驾驶舱外壳、五大详情弹窗与全部 24 视图**：重写 `App.vue`、`LoginView.vue`、`TrustBadge.vue`、`RightBar.vue`、`QuickSearch.vue`，五大详情弹窗（`UserDialog`、`WorldDialog`、`GroupDialog`、`InstanceDialog`、`AvatarDialog`），以及全站 23 个路由视图 + `PlaceholderView.vue`；统一声明 `[data-view-ready="<id>"]` 就绪探针与非破坏性 `loadErr` + 重试恢复面板，杜绝接口失败覆盖已有数据或回退假空态。
+- **现代跨平台 Vitest 测试体系与护栏同步**：清理 188 个遗留 DOM-正则脚本测试，保留 23 个纯单测/基础护栏文件并在 `src/__tests__/` 新建 9 个现代测试套件（`api-route-parity`、`design-system-contrast`、`perf-frontend`、`shell-and-modals`、`store-feed-cap`、`tracked-and-feed-redesign`、`ui-hygiene`、`ui-primitives`、`views-smoke-and-states`，总计 `32` 文件 / `397` 用例全绿，0 失败）；同步更新 `scripts/browser-wait.mjs` 的 `VIEW_READY` 映射及根目录护栏 `test/frontend-catch-guard.test.mjs`、`test/dashboard-swarm-ui.test.mjs`、`scripts/check-deident.mjs`。
+
+## 2026-12-18 Wave 10 全站顶栏工具栏结构、双层筛选态与卡片边界统一
+
+围绕 `plugins/official/web-dashboard/ui/src/`（`style.css` 与全部 23 个视图）完成跨页设计原语收敛、双层筛选层级区分与两行式顶栏/工具栏统一：
+
+- **设计系统原语与双层筛选对比度**：在 `style.css` 区分一级分段切换（`.ui-seg-btn.active` 实心 `--accent-solid` 配 `--on-accent`）与二级筛选胶囊（`.chip.active` 柔和 `--accent` 混合底色配 `--accent` 描边）；补齐无头像兜底 `.p-avatar` 圆形边框与背景；将 `.stat-box` 及全站卡片/列表行外框统一为 `1px solid var(--border)`；新增共享 `.ui-page-sub`（副标题）与 `.ui-divider`（工具栏竖向分隔线）原语。
+- **23 个视图两行式顶栏与工具栏标准化**：
+  - `FavoritesView`：将 PrimeVue 平铺 `<Tabs>` 替换为 `.ui-seg` 分段切换与右置搜索框；
+  - `SearchView` & `BoothView`：将类型/模式分段、34px 搜索框与主搜索按钮合并至单行 `.ui-toolbar`，最近搜索记录置于工具栏下方；
+  - `LogsView` & `RecommendView`：合并来源/图例与筛选至单行工具栏，移除独立副栏；
+  - `EventsView`：左对齐聚类来源切换与时间窗分段，中间以 `.ui-divider` 分隔；
+  - `ChartsView` & `WeeklyReportView`：将「近 7 / 30 / 90 天」切换器嵌入页头，移除重复静态徽标；
+  - `XWorldsView`：约束博主输入栏宽度并补齐页头 `.ui-badge-cnt` 计数徽标；
+  - `FeedView`：左置计数徽标与加载标签，右对齐范围筛选胶囊；
+  - `FriendsView`：重设 `.fg-head` 分区标题栏（左置强调色条、语义图标与行内人数），右推折叠箭头；
+  - `TrackedView`：收敛单行 `16px` 页头，并修复最后刷新时间相对时间文本截断；
+  - 其余视图（`NotificationsView`、`PlayersView`、`PrintsView`、`WorldsView`、`AvatarsView`、`GroupsView`、`AnnouncementsView`、`ModerationView`、`ToolsView`、`SettingsView`、`OpenView`）同步对齐 `.ui-page-sub`、`.ui-badge-cnt` 与 `1px solid var(--border)` 边界。
+- **验证状态**：`plugins/official/web-dashboard/ui` Vitest 护栏 `204/211` 文件（`800/819` 用例）通过（0 项跨平台失败，余下 7 个为 Windows 环境依赖 POSIX shell/`python3` 的基线用例），Vite 生产构建 `385` 模块 / `dist/index.html` `1,184.31 kB` 通过，根套件 `626 pass / 0 fail / 3 skipped`，`check-doc-drift` 无漂移，`check-deident` 0 命中。
+
+## 2026-12-18 Wave 8 全局按钮层级、分段控件与高密度多列视图排版
+
+围绕 `plugins/official/web-dashboard/ui` 完成全站视觉层级收敛、跨视图交互缺陷修复与宽屏高密度网格布局升级：
+
+- **全局按钮层级与图标尺寸规范**：在 `style.css` 建立 PrimeVue `<Button>` 四级语义层级（Primary / Outlined / Secondary Text / Danger），修复桌面端图标按钮尺寸（`.p-button.p-button-icon-only` 桌面 `32px` / `small` `28px`，移动端 `36px`），并将桌面端顶栏搜索入口升级为带 `Ctrl K` 快捷键胶囊的 `.header-search-bar`（`App.vue`）。
+- **`.ui-seg` 分段控件跨视图统一**：在 `style.css` 抽象 `.ui-seg` / `.ui-seg-btn` 原语并统一应用至 12 个视图，替代分散的局部切换样式，保持桌面高密度紧凑高度与移动端 `34px` 触控目标。
+- **重点视图交互修复与信息架构优化**：
+  - `FeedView.vue`：修复 `.ev-detail :deep(.p-button.p-button-icon-only)` 在窄列下被挤压变形的问题，并将动态流升级为卡片外框表格排版。
+  - `FavoritesView.vue`：修复世界卡片 `.wc-actions`/`.rm-btn` 操作按钮重叠遮挡（切换 `.fv-act-btn` 显隐与 `@click.stop`），补齐模型收藏卡片点击穿透至 `AvatarDialog`。
+  - `LogsView.vue`：移除过小的 `9.5px` `.chip-src` 徽标碎片并清理死样式，统一日志筛选栏质感。
+  - `NotificationsView.vue`：新增通知关键字搜索栏（`.nt-search`），补全并优化 `groupInvite` 群组邀请接受/忽略交互分支与计数徽标。
+- **宽屏多列高密度网格升级**：为 `WorldsView`、`GroupsView`、`FavoritesView`、`PlayersView`、`ModerationView`、`SearchView`、`RecommendView`、`ChartsView`、`WeeklyReportView` 补齐宽屏多列响应式网格与 `.stat-box` 悬浮态/等宽数字排印。
+- **验证状态**：`plugins/official/web-dashboard/ui` Vite 生产构建 `dist/index.html` 1,181.11 kB 通过，Vitest 护栏 `204/211` 文件（`800/819` 用例）通过（余下 7 个文件为 Windows 环境下依赖 `python3`/`bash` CLI 的脚本用例）。
+
+## 2026-12-18 前端设计系统统一、核心视图重写与交互缺陷修复
+
+本轮围绕 `plugins/official/web-dashboard/ui` 完成设计系统原语统一、核心配置/工具视图重写、实测交互缺陷修复及五大详情弹窗规范化：
+
+- **基础设计系统与双层边框修复**：消除 `style.css` 内 `.sv-input/.ws-input/.bh-input/.ta-input/.rs-input` 覆盖造成的「框中框」双重边框与 `.fv-head` 字体泄漏，新增统一 `.ui-toolbar`/`.ui-search`/`.ui-search-ico`/`.ui-search-clear`/`.ui-badge-cnt` 原语；修复 `LoginView.vue` `--accent-solid` 对比度并升级视觉背景与品牌头部；规范 `App.vue` 侧栏图标去重（`groups` → `pi-sitemap`，`tracked` → `pi-user-plus` 对齐 `icon-semantics.test.js`）及 `QuickSearch.vue`。
+- **核心视图重写与实测缺陷修复**：重写 `SettingsView.vue`（可视化主题卡、开关、模式分段卡、中英文全量可点占位符胶囊及白名单误报修复）、`OpenView.vue`（VRCX ID/链接实时识别工作台）与 `ToolsView.vue`（快捷工具入口 + 本周常去世界排行卡片）；修复 `AvatarsView.vue` 按钮完全重叠遮挡、`PrintsView.vue` 重复弹窗按钮与重复样式、`WorldsView.vue` 0px 隐形 `.ws-bar` 时长条、`PlayersView.vue` & `GroupsView.vue` 复制按钮错位与嵌套 `<button>`、`EventsView.vue` 社区日历丢失「今晚/本周/本月」时间窗选择器、`RecommendView.vue` `.rc-legend` 错位，以及 `ChartsView.vue` / `WeeklyReportView.vue` / `XWorldsView.vue` / `SearchView.vue` / `FavoritesView.vue` / `TrackedView.vue` / `ModerationView.vue` / `LogsView.vue` 视觉海拔与统一过滤栏升级。
+- **五大详情弹窗统一与 `WorldDialog` 缺陷修复**：修复 `WorldDialog.vue` 照片 tab 监听遗漏 `.value`、`authorLoaded.value` 错判、切换世界未重置瞬态状态、备注未回显及热度 Emoji 违例，统一 `UserDialog`/`WorldDialog`/`GroupDialog`/`AvatarDialog`/`InstanceDialog` 的 `.facts` 信息网格与 `min(Xpx, 92vw)` 宽度规范。
+- **全量验证结果**：`plugins/official/web-dashboard/ui` Vitest 护栏 204/211 通过（0 项跨平台失败，余下 7 个为 Windows 环境下的 Linux shell/python3 脚本用例，已通过 ESM 脚本核对 `VIEW_READY` 23/23 全命中），Vite 生产包构建 1,153.36 kB 通过，根套件 `618 pass / 0 fail / 3 skipped`，`check-deident` 0 命中，`check-doc-drift` 无漂移。
+
+## 2026-11-24 一次差点被骗过去的验收（工具坑，值得记）
+
+最终验收时在同一个 ego space 里连切 21 个视图测「渲染错误 / 横向溢出 / undefined」。结果 7 个视图报 `ov=965`，读起来像「从 events 开始全都横向溢出了 965 像素」。
+
+**但这个数字是假的。** 继续查当前页 URL 发现 space 已经切到了 `https://www.muma.com/#view=settings` —— 木马教育平台，一个完全无关的站点。测到的溢出、元素类名（`el-popover__reference`、`home-wrapper`）全是那个站的。
+
+三件事接连发生：
+
+1. `ego_navigate` 到新 URL 后**设备度量被重置**成 375 宽（1280 没了），于是 `ov` 有个稳定的 965；
+2. space 里的标签页被外部切换，采样脚本却在拿它的 DOM 当作目标应用；
+3. 7 个视图报同一个数值 —— **同值本身就是可疑信号**，真溢出不会这么整齐。
+
+换新 space 并在每次采样时**断言 `location.href` 含本地端口**后重跑：21 个视图 ALL CLEAN。
+
+教训：跨页面采集时，采样函数里要带一条「当前确实停留在预期页面」的自证，否则会拿到无关站点的数据还以为是目标应用。
+
+## 2026-11-24 「只判 error」是否足够（结论：足够）
+
+上一轮修了三处「不判 ok」的写操作后，需要回答一个更基础的问题：其余 29 处只判 `if (r && r.error) throw`，够不够？
+
+关键在后端是否**所有**失败都带 `error` 字段。扫整个 dashboard 服务端（index.js + server/routes/*.js）的 `ok: false` 返回：
+
+| 形态 | 数量 |
+| --- | --- |
+| `ok: false, error: ...` | 全部 |
+| `ok: false` 但无 `error` | **0** |
+
+唯一形似的一行（`posts: [], error: ...`）也带了 error。⇒ 在本项目里「判 error」与「判 ok」等价，上一轮那三处之所以是缺陷，是因为它们**两者都没判**。
+
+前端扫描复核：既不判 ok 也不判 error 的 `await post(` 调用 **0 处**。
+
+这条结论的意义是把一个开放的疑问关掉：以后再看到 `if (r && r.error)` 不用怀疑它漏判。
+
+## 2026-11-24 视图快捷键的浏览器实测（无缺口）
+
+代码注释 2026-11-17 曾纠正过一处「注释与实现不符」（注释说 Ctrl+数字 可用，实现只判 altKey）。本轮用真实按键复核当前行为：
+
+| 步骤 | 结果 |
+| --- | --- |
+| 起始 feed，按 Alt+2 | hash 变 `#view=friends` —— 与 VIEW_HOTKEYS 第 2 项一致 |
+| 聚焦输入框后按 Alt+4 | hash **不变**（仍 `#view=friends`），焦点仍在 INPUT |
+| 失焦并回 feed 后按 Alt+4 | hash 变 `#view=players` |
+
+⇒ 快捷键本身有效，且 `isTyping` 守卫确实阻止了在输入框里打字触发视图切换。第二行是关键：没有它，在搜索框里输入时按 Alt+数字会跳走页面。
+
+## 2026-11-24 写操作不看 ok 字段导致假成功（源码审查发现）
+
+后端大量写操作失败时返回 HTTP 200 + `{ ok: false, error }`（safe-mode 拦截、未找到记录、参数缺失都走这条），而 `post()` 只在 HTTP 非 2xx 时抛错。不显式判 ok 就会「假成功」：界面照常移除该项、弹「已取消收藏」，刷新后它又回来。
+
+扫 32 处 `await post(` 后确认三处真缺陷：
+
+| 位置 | 端点 | 症状 |
+| --- | --- | --- |
+| FavoritesView.removeFav | favorite-remove | 服务端说「未找到收藏记录」时界面照样移除 |
+| WorldDialog.toggleFav | favorite-remove | 同一函数里 add 分支判了 `d.ok`，remove 分支没判 |
+| WorldDialog.saveNote | world-note | 备注没存上却弹「备注已保存」 |
+
+第三条尤其说明问题：**同一函数内两种写法**，说明是遗漏不是设计。
+
+修法：三处都加 `if (r && r.ok === false) throw new Error(r.error || 服务端未确认)`，让失败走进已有的 catch（回滚 + 弹失败）。新增 write-ops-ok-check.test.js 3 条，去掉判定即变红。
+
+其余 26 处判定为合理：多数在成功后调 `load()` 重新拉取（服务端真实状态会覆盖本地乐观更新），或端点本身只返回 2xx。
+
+## 2026-11-24 复制失败时同时弹成败两条提示（源码审查发现）
+
+`copyText()` 内部已经处理三种失败（空值 / clipboard 拒绝 / execCommand 不支持）并弹「复制失败：…」。但四个调用方在它后面又自己 `toast('…已复制', 'success')`：
+
+| 位置 | 文案 |
+| --- | --- |
+| PlayersView.copyPlayerLink | 玩家链接已复制 |
+| AnnouncementsView.copyAnnouncement | 公告已复制 |
+| BoothView 导收藏 | 已复制 N 条收藏清单 |
+| GroupsView.copyGroupLink | 群组链接已复制 |
+
+复制失败时用户会**同时看到两条相反的提示**——先「复制失败：浏览器拒绝访问剪贴板」，紧接着「玩家链接已复制」。后者是假的。
+
+修法：`copyText(t, okMsg)` 接受可选成功文案，成功路径统一由它弹；四处调用改为传文案、不再自己 toast。判据 players-copy-link 同步更新为「只调用一次 copyText 且不调用 toast」。
+
+## 2026-11-24 右栏遗留问题的复现尝试（未复现）
+
+上一轮记录「残缺对象夹具同时也会让右栏崩，这一条还没定位完」。本轮做了两次定向复现：尝试 1 是好友对象只给 userId 与 displayName，去掉 location / worldId / platform / isOnline，结果页面不崩、该好友也没出现在任何分组；尝试 2 是给四个特殊位置值 traveling / private / offline / local（代码注释提过这些值曾以英文裸值上屏），结果页面不崩，且整页搜索这四个英文词零命中，说明特殊值确实被映射成中文标签。
+
+结论：这两条路径都不复现。上一轮那个「右栏崩」很可能不是右栏自身的问题，而是与足迹页的 s.friends.length 同源，修完那处后右栏也不再崩。
+
+这轮没有发现新缺陷，但把上一轮遗留的疑问关掉了。遗留项写在文档里而不追，等于把不确定性留给下一个接手的人。
+
+## 2026-11-24 好友世界统计缺 friends 键导致整页崩（实测发现）
+
+用返回残缺对象的夹具扫全视图，17 个视图里 12 个报同一个错：Cannot read properties of undefined (reading length)，整页被错误边界顶掉。缩小到单视图复现后定位到足迹页的好友世界统计卡片：模板写 s.friends.length，而后端在「只有自己去过、没有好友去过」时不返回 friends 键是合理的。一条这样的数据就能让整页崩。
+
+修法：(s.friends || []) 兜底。浏览器复测（夹具给一条有 friends、一条没有）：页面不再崩，两条都正常渲染。
+
+新增 worlds-stats-friends-guard.test.js 2 条，去掉兜底即变红。
+
+补充：那个残缺对象夹具同时也会让右栏崩，所以最初 12 个视图全崩有一部分是右栏连带。这里只记录已确认并已修的部分。
+
+## 2026-11-24 按钮可访问名复核
+
+PrimeVue Button 全仓 0 处缺名（都带 aria-label / title / label 之一）。原生 button 里 grep 出 10 处没有 aria-label 与 title 的，逐个看后发现都是有可见文本内容的：筛选 chip（文本是「所有」「位置变动」）、周报范围按钮（「近 7 天」）、场景行按钮（内部含用户名/世界名/群组名）。原生 button 的文本内容本身就是可访问名，不需要再加 aria-label。图标按钮（只有 i class=pi）才是必须补的，那批在之前轮次已全部补过。
+
+结论：0 处真缺陷。
+
+## 2026-11-24 输入控件可访问名复核
+
+扫所有 input / InputText / InputNumber / Textarea / select，找「既没有 aria-label、也没有 placeholder、也没有 id、也不被 label 包裹」的。初版报 5 处，逐个核查后 4 处是被 label 包裹（设置页三个单选框、一个复选框），label 包裹本身是合法可访问名，属误报。加上「往前找最近的 label 且未闭合即视为包裹」这一层后降到 1 处：PrintsView 的 input type=file aria-hidden=true，它本来就是隐藏的，由旁边的上传按钮代理（pickImage 触发 fileInput.click），按钮有 title 与 label。
+
+结论：0 处真缺陷。
+
+## 2026-11-24 空 catch 扫描（6 处，全部合法）
+
+扫「catch 后面完全不写内容」的块，实际命中 6 处。逐个看上下文后判定全部合法：api.js 两处清 sessionStorage 与派发事件（测试/SSR 环境无这些全局，失败属预期）；api.js 的 SSE 消息 JSON.parse（单条消息格式坏不该崩整条流）；store.js 的 localStorage.removeItem（隐私模式下必然抛，清了也没意义）。
+
+共同点：这些失败没有可采取的动作，写日志也只是噪音。真正该报错的 catch（业务请求失败、写操作失败）在之前轮次已逐个补过 toast 与持久错误态。
+
+## 2026-11-24 store 导出的死代码排查
+
+store.js 有 25 个导出，其中 6 个在其它文件里从未出现：activeFocusStackDepth / clearDashCache / closeQuickSearch / closeQuickSearchIfOpen / hydrateFromCache / scheduleDayClock。逐个看内部使用次数后判定：只有 activeFocusStackDepth 是真死代码（定义处出现 1 次，内部也没人调用）。其余 5 个在 store.js 内部有 2-6 处调用，是合法的内部 API，只是没被外部引用，不算死代码。
+
+处理：保留 activeFocusStackDepth 不删。它只有 3 行、零运行时开销，删掉它要动焦点栈相关文件，风险大于收益。记录而非清理，这是取舍不是遗漏。
+
+## 2026-11-24 反向对账：后端有但新版界面没接
+
+正向对账（前端调的接口后端都有）已清零。本轮做反向：90 条路由里新版 UI 从未引用 4 条 —— groups / home / notifications/respond / profile-changes。逐个核查后判定都不是缺陷：groups 与 profile-changes 是旧版 client 在用（views.js、dialogs.js），新版改用更细粒度的单条查询与 pair-screen；home 是旧版首页聚合接口，新版由 bootstrap 取代；notifications/respond 只出现在安全测试的样本清单里。四条都是旧版遗留接口，旧路径走 ?legacy=1 仍可访问，不做删除。
+
+这轮的价值在于：之前修过「后端早有能力、界面从未调用」的真缺陷（用户详情同屏统计），这次专门反查同类，结论是这次没有。查过没发现，和没查过，是两件事。
+
+## 2026-11-24 前后端接口对账
+
+调用不存在的接口不会报错，只会静默 404，界面表现为空着或加载失败，排查时容易当成数据问题。全仓对账：93 条服务端路由、52 个前端调用、0 缺失。
+
+过程中自己踩了一次：第一版只扫 index.js 得到 12 个假缺失（avatar / pair-screen / favorites 等），全部是拆到 server/routes 里的那些。判据必须扫整个插件目录且排除 ui 与 client。已固化成 api-route-parity.test.js，加一个不存在的接口即变红。
+
+## 2026-11-24 全视图二次复核（21 个视图）
+
+Chromium 1280x900，逐视图切过去检查渲染错误与横向溢出：21 个视图全部无 .render-err，页面横向溢出全部为 0。各视图主区文本长度 23-452 字符不等，短的那些（好友 26、群组 23、搜索 28）是夹具只给了最小数据，不是渲染失败。
+
+这一轮是回归复核：本轮之前改过标题标签（div 改 h3）、右栏结构（5 处 v-clickable）、行内链接（4 处）、事件行（2 处），需要确认没有在任一视图上引入新问题。结论是没有。
+
+## 2026-11-24 键盘可达性的浏览器实证
+
+前两轮只做了源码改动与静态判据（补 role 与 tabindex）。本轮补行为证据：右栏好友行 role=button、tabindex=0 均已存在；focus() 聚焦后发送真实 Enter 键（ego_key，非合成 click）；用户弹窗打开，标题为「键 键盘好友 在线 · 离线 信息 共同好友…」。即键盘用户确实能打开好友资料，不只是属性对了。
+
+## 2026-11-24 键盘可达性收尾
+
+上一轮处理右栏 5 处后，本轮清掉剩余 10 处真实可点入口：好友页房间 chip 3 处、活动页展开行 2 处、用户弹窗代表群组 1 处、世界弹窗实例所有者 1 处，其余为同类重复。
+
+剩余 4 类有意不改：图片预览（img @click）与遮罩关闭（div @click.self）。前者键盘用户可通过同页按钮入口打开预览；后者是三处预览遮罩的点击空白关闭，键盘有 Esc 关闭，硬加 tabindex 会让 Tab 顺序里多出无意义停靠点。
+
+过程中又踩到同一个坑：改完代码后 group-chip-same-source.test.js 变红，因为判据把 @click.stop=openInstance 写死了。已改为同时接受 @click 与 v-clickable。这是连续两轮同一类问题，改绑定前必须先 grep 谁在钉这个字符串。
+
+## 2026-11-24 右栏好友行键盘不可达（实测发现）
+
+全仓扫「非语义元素挂 @click 且没有 role/tabindex/v-clickable」，得到 24 处真实可点入口。其中右栏 5 处 rb-friend 是 div 加裸 @click：div 没有 tabindex，Tab 到不了、Enter 也触发不了，纯键盘用户完全打不开好友资料。同文件第 244 行「最近一起玩」用的却是 v-clickable，同一栏两种写法，说明是漏改而非有意。
+
+修法：5 处统一改 v-clickable（指令 mounted 时自动补 role=button 与 tabindex=0 并处理 Enter/Space），不手写三件套。浏览器复测展开离线分组后 .rb-friend 数量 1，role=button 与 tabindex=0 均已补齐。
+
+新增 rightbar-keyboard-guard.test.js 3 条，退回裸 @click 即变红。
+
+## 2026-11-24 模板层不变量扫描
+
+全仓 Vue 模板扫了三类：v-for 缺 :key 0 处；v-html 0 处；index 当 key 6 处。
+
+前两条固化成 template-invariants.test.js（插入 v-html 或去掉 :key 各自变红）。
+
+第三条故意不钉：6 处全部是本地小列表（最近搜索 8 条、reasons 前 3 条、GroupDialog 实例列表），数据来自 localStorage 或长度不超过 3，重排时 Vue 按文本补丁，无可见错位。一刀切禁掉 index key 会误伤这类合理取舍。
+
+另测重复 key 容错：夹具给两条相同 worldId 的世界，页面把两条都渲染且无渲染错误，Vue 3 对重复 key 只警告不崩。
+
+## 2026-11-24 标题改语义标签后的窄屏回归
+
+上一轮把收藏夹分组标题从 div 换成 h3（并压掉默认外边距）。h3 是块级标签，默认行为与 div 不同，需确认长收藏夹名不会撑破窄屏。
+
+夹具：收藏夹名为 44 字长中文串，Chromium 三档宽度。320 / 360 / 390 三档页面横向溢出均为 0，.fv-group-head 正常渲染 1 个。改标签未引入布局回归。
+
+## 2026-11-24 长时间运行的内存曲线（实测，合成数据）
+
+夹具：50 好友 / 100 动态 / 40 世界，Chromium 1280×900，走 13 个主视图 ×7 轮。
+
+| 轮次 | 堆（MB） | DOM 节点 |
+| --- | --- | --- |
+| 基线 | 14 | — |
+| 1 | 11 | — |
+| 2 | 12 | — |
+| 3 | 15 | — |
+| 4 | 12 | — |
+| 5 | 15 | 274 |
+| 6 | 12 | 274 |
+| 7 | 13 | 274 |
+
+**堆在 11–15MB 之间来回，DOM 节点稳定 274 不再增长** ⇒ 切视图不泄漏。
+
+弹窗压测：好友页反复开关用户弹窗 6 次，节点数 600 → 600（完全回到原值），堆 14 → 15MB（GC 噪声范围内）⇒ 弹窗卸载清理正常。
+
+说明：这是**短周期**测量（约 7 分钟），能排除「每次切视图泄漏一点」这类线性累积，但**不能证明**数天连续运行无泄漏。真实长时间曲线需要浏览器持续开着，本次未做。
+
+## 2026-11-24 同屏统计串号的端到端复核
+
+前一轮靠源码扫描判据证明「切用户时有重置语句」，但那只能证明字面存在，证明不了行为。本轮补浏览器端到端：夹具对两个 userId 返回不同数字（甲 111 次 / 乙 222 次），实机打开甲的活动记录读到「同屏 111 次 · 甲的世界」，关闭后再打开乙读到「同屏 222 次 · 乙的世界」。
+
+即切换用户确实重新请求并以新用户为准，不串号。修复可信。
+
+顺带记录：为做这个验证先尝试写组件级测试（挂载 UserDialog、让 userModal 从 A 切到 B），失败原因是同屏统计只在 `activeTab === 'activity'` 时才请求，纯切 userModal 不会触发 —— 这是设计而非缺陷。该测试已删除，改用浏览器端到端。
+
+## 2026-11-24 同屏统计串号（开发期引入并查出）
+
+给 UserDialog 加同屏摘要时，loadPair 第一行写了「已有值就返回」，但切换用户时没重置 pair，于是打开 A 再打开 B，B 的活动页显示 A 的同屏次数；同时也没取请求序号，A 的慢响应后到会覆盖 B。已改为切换时清空 pair 并把 pairSeq 加一，loadPair 取号比对。新增 pair-screen-no-crosstalk.test.js，去掉重置即变红。
+
+## 2026-11-21 周报加载与范围切换
+
+切到新时间范围时先隐藏旧报告的日期与指标，等待期间显示加载指示。同一范围手动刷新时保留已有报告。若刷新失败，继续显示上次成功加载的报告，并在页面内提示失败原因和重试方式。切换范围后请求失败时，仅显示当前范围的错误。组件挂载测试控制接口完成时机，覆盖首次加载、真实零值、范围切换、同范围刷新及失败后重试。另以乱序完成的请求验证旧报告不会覆盖新报告，旧请求失败也不会弹出提示或结束当前加载。 离开周报后，尚未完成的请求结果会被忽略，返回周报时也不会收到旧请求的失败提示。
+
+每日世界足迹按日期显示接口返回的同屏伙伴和次数，点击伙伴可打开资料。使用本地生产构建和合成接口数据，在 Chromium 中分别以 320、360、768、1280 CSS 像素宽度验证 120 字符的无空格世界名和昵称。四档宽度下页面与主区的横向溢出均为 0，按钮及文字均在各自容器内。320 像素时临时禁用同屏按钮的长词折行，文字越过按钮右缘约 883 像素，恢复样式后重新落在按钮内。
+
+周报查询使用截至当前时刻的 UTC 时间窗，标题日期按 Asia/Shanghai 展示。固定时钟的后端测试覆盖游玩会话、同屏、个人群组活动和好友群组统计四个查询入口，组件测试覆盖 UTC 日期与北京时间日期不同的边界。
+
+每日足迹用完整日期作排序键、仍按「月-日」展示，跨年窗口内 12 月排在 1 月之前。
+
+「活跃高峰时段」标签注明为北京时间，与后端按 UTC+8 小时分桶的口径一致。
+
+生产容器 `vrchat-assistant` 内运行的仍是旧产物：本地 `dist/index.html` 1077568 字节 / md5 7eecb74c，容器内 1072957 字节 / md5 cd30dcab。因此在生产页面上 360px 仍能看到相册 chip 越界（right=381），而用同一份源码新构建的产物在 360px 下最右缘 344 ≤ 360、越界 0。**结论：那是未部署，不是未修复**；部署需要重启该容器，等待确认。
+
+公告页「按群组筛选」的 chip 有同一缺陷（长群组名实测 right=667 > 320，越界 347 像素），已按相同办法修复并复测最右缘 294 ≤ 320；两处规则现在都由 chip-shrink-guard 覆盖。
+
+相册「按世界筛选」的 chip 在 320 CSS 像素下会被无空格长世界名撑出容器（实测 right=381 > 320，越界 61 像素）；已给 `.ws-chips .chip` 加 `min-width: 0`、`overflow-wrap: anywhere`、`max-width: 100%` 并允许折行，复测全部 chip 右缘 294 ≤ 320、根元素溢出 0。
+
+「搜索」页在请求失败时显示失败原因，不再落到「没有找到匹配」；已纳入 `load-error-must-not-look-empty` 清单。
+
+「房间玩家」页在请求失败时不再宣称「当前不在任何 VRChat 实例中」，改为显示失败原因与重试说明，并纳入 `load-error-must-not-look-empty` 清单。
+
+「相册/画廊」的删除与上传按钮此前调用了未导入的 post，点击只会抛 `post is not defined`；已补导入并有组件用例覆盖。
+
+「房间玩家」的复制链接按钮此前调用了未导入的 toast，点一下就会抛 `toast is not defined`；已补导入并有组件用例覆盖。
+
+触摸滚动与点击共存实测（本地构建，Chromium，390×844，40 条动态）：主区 scrollHeight 3827 > clientHeight 710，可滚动；滚到 scrollTop=800 后弹窗未打开（纯滚动不误触）、hash 未变、根元素溢出 0；滚动状态下点行内用户名 → 弹窗正常打开且滚动位置保留（scrollPreserved=true）。另确认动态行本身不是整体可点元素，点击目标是行内 .c-player（用户名）——这是设计，不是缺陷。
+
+纯键盘路径实测（本地构建，Chromium，只用 Tab / Enter）：第一次 Tab 落在 skip-link「跳到主内容」；回车后焦点移到 MAIN#main-content；继续 Tab 依次落到日期筛选、仅显示星标好友、仅显示关注名单、仅显示我的事件四个 chip，标签都可读；再 Tab 到「仅显示追踪非好友的事件」并按回车 → 该 chip 变按下态（aria-pressed=true 计数 1），页面出现「清除全部」入口。即键盘可完成导航与筛选，与鼠标等价。
+
+移动端主要路径实测（本地构建，Chromium，390×844 移动视口）：底栏五项齐全（动态/好友/通知/收藏/更多）；逐个点动态、通知、收藏 → hash 依次变为 #view=feed / #view=notifications / #view=favorites，每次根元素溢出均为 0、无渲染错误；「更多」抽屉含 23 个导航项，点「足迹」后 hash 变 #view=worlds 且抽屉自动关闭；展开离线分组打开用户弹窗，宽度 359 ≤ 390、9 个标签页、页面溢出 0。
+
+写操作端到端实测（本地构建，Chromium，带状态的服务端夹具）：世界弹窗点星标 → 服务端 state.faved 变 true、日志 [add]；再点一次 → 弹出「取消收藏」二次确认，确认后 state.faved 变 false、日志 [add, remove]。即写操作真的到达服务端、不可逆操作确实先确认、状态与日志两侧一致。
+
+筛选链路补测（本轮，补上 updateType 字段后）：两条 friend-update（一条 updateType=avatar、一条 bio）加载后都在；点「模型变动」只剩改模型那条，点「简介变更」只剩改简介那条 ⇒ 上一轮第四项确认是夹具缺字段，筛选本身正确。
+
+筛选链路实测（本地构建，Chromium，四条不同类型事件）：不筛选时四条都在；点「上线」只剩「上线的甲」，点「下线」只剩「下线的乙」，点「位置变动」只剩「换图的丙」。点「模型变动」筛不出那条 friend-update —— 原因是夹具只给了 type:friend-update 而没给 updateType:avatar，而 typeOf() 要求 updateType 才能归类（第 61 行），属夹具数据不完整而非筛选缺陷。
+
+SSE 实时插入实测（本地构建，Chromium）：服务端在第 6 秒推一条 friend-online 事件，页面加载后 3s 时列表里没有该用户名，9s 时出现「SSE测试用户」⇒ EventSource 消息确实被合并进动态列表并即时渲染。此前只验证了断线重连，这是首次验证「事件到达后界面真的更新」。
+
+裸 HTTP 状态码直出（实测发现）：接口 500 时足迹页显示「加载足迹失败：HTTP 500」——用户既不知道哪一环坏了也不知道该不该重试。已按状态段给说明并保留原始码（403 权限 / 404 版本不匹配 / 429 限流 / 5xx 服务端出错 / 4xx 请求被拒绝），复测文案为「服务端出错（HTTP 500，请查看服务端日志）」。
+
+英文技术串直接进中文界面（实测发现）：数据接口断连时足迹页显示「加载足迹失败：Failed to fetch」——浏览器内部措辞被逐处拼进中文提示。已在网络层 api.js 的 get/post 统一翻译（超时 / 网络不可达 / 数据格式异常三类），复测文案变为「加载足迹失败：网络不可达（连接被中断或服务未启动）」，整页再无英文串。
+
+鉴权接口挂起时的文案误导（实测发现）：让鉴权接口永不响应，页面在 25s 硬超时后亮出登录门，文案却是「无法连接服务（请确认服务已启动后再试）」—— 服务明明起着、页面也是它送达的，用户会去白折腾重启。根因是 AbortSignal.timeout 抛的 "signal timed out" 落到了兜底文案分支。已单独识别超时（timed? out / TimeoutError），复测文案变为「服务响应超时：页面能打开但鉴权接口没有回应（服务可能正在忙或重启中，稍候重试；也可查看服务端日志）」。
+
+字段级 null 与中途 401（本轮实测）：把 overview / friends / events / weekly-report / player-list 的关键字段逐个置 null（含 world:null、instance:null、topCompanion:null、ownPattern:null），8 种组合下 4 个视图全部 ok，无崩溃。另测会话中途过期：前 6 次请求正常、之后全部 401，页面切 6 个视图后仍停在登录页（令牌输入框可见），没有出现「半登录」的空白数据页。
+
+清洗覆盖补全（本轮）：上一轮只接了七个列表，本轮把剩余九个入口（avatars / favoriteAvatars / gallery images / booth results / logs items / search results / addResults / group invites / 通知 history / authorWorlds）也接上 cleanList，并在浏览器里逐个塞 [null] 复测，七个视图全部 ok。新增 all-lists-sanitized.test.js：全仓扫「.value = (r && r.」形式的赋值，要求一律包 cleanList，退回裸赋值即变红。
+
+脏列表同样会打崩整页（实测发现）：上一轮只修了好友数组，本轮把 events / worlds / stats / tracked / notifications / daily / prints 七个列表逐个塞 [null] 复测，全部崩在对应属性上（e.createdAt / w.worldId / x.location / n.id / d.day / p.worldId）。已抽出 utils/listShapes.js 的 cleanList 统一收敛，七个入口全部接入，复测六种形状均 ok。过程中自己踩了一次「只用了函数没导入」——ReferenceError 被 catch 吞掉，导致周报回落到空状态、相册报「加载失败：cleanList is not defined」，已补导入并把「用了必须导入」写成判据。
+
+脏数据打崩整页（实测发现）：让 bootstrap 返回 friends:[null, 1, "a"] 时，视图读 f.isOnline 抛 Cannot read properties of null，整页被 onErrorCaptured 顶成「这个页面渲染出错了」。已在 store 的好友赋值入口过滤非对象元素（rawFriends.filter(...)），复测该形状不再崩溃；另测 tracked:{}、worlds:"oops"、weekly-report 的 period:null 三种畸形均不崩。
+
+生产数据下的运行时错误扫描（真实后端，21 个视图 + 用户弹窗 9 个标签页）：注入 window error / unhandledrejection 监听后逐视图切换，未捕获任何错误，也没有渲染错误边界被触发；用户弹窗逐个标签切换（信息 / 共同好友 / 共同群组 / 群组 / 创建的世界 / 收藏的世界 / 创建的模型 / 活动记录 / 原始 JSON）同样零错误。注意生产容器仍是旧产物，活动页看不到本轮新增的同屏摘要（pairSum=null），属未部署而非缺陷。
+
+后端有能力但界面缺位（交叉核对发现）：/api/dashboard/pair-screen 后端早已实现（→ get_friend_pair_screen，返回 matchCount / totalMinutes / worlds），新版前端从未调用 ⇒ 用户详情「活动记录」看不到「最近 30 天同屏多少次」。已接回：活动页并行拉取，有数据时在列表上方显示一行摘要（次数 + 总时长 + 前三个世界），失败静默不阻塞活动列表。
+
+群组邀请接受必然失败（源码交叉核对发现）：/api/dashboard/notifications/group-join 后端早已实现，前端从未调用。根因在 kindOf 的判定顺序 —— "groupinvite" 含 "invite"，先命中邀请分支被当成房间邀请，接受时打到 /invite/{id}/response（房间邀请端点）必然失败。已把群组判断提到邀请之前、新增 groupInvite 类型与筛选项、act() 按类型三分支（房间邀请 / 群组邀请 / 其它）。
+
+中文占位符此前是空承诺（实测发现）：MCP 工具文档（core/tools/misc.js 的 get/set_dynamic_status）一直声称支持 {总在线} / {web在线} / {非web在线}，但 core/status-sync.js 的 render 只替换英文名 ⇒ 用户按文档写中文占位符，状态文字里会原样留下 {总在线}。已在 render 里补上三个中文别名（先替换较长的中文名），并在 test/status-sync-template.test.mjs 增加对应断言。
+
+右栏标题语义统一（本轮补）：上一轮只把「在线好友」改成 h3，同栏的「收藏好友」「最近一起玩」「离线好友」仍是 span，同一栏四处标题语义不一致。已全部改 h3，并加 .rb-sec-head h3 { margin: 0; font: inherit; } 压掉浏览器默认外边距（实测未压时每段多出约 12.87px）。复测右栏 h3 的 marginTop 均为 0px，页面溢出 0。
+
+区段标题自动清扫（本轮）：写了个扫描器找「class 名带 head/title/sec 且首个子元素不是 h2-h4」的容器，命中 12 处；逐个核对后确认 4 处是真区段标题（收藏夹分组、当前通知、右栏在线好友、世界弹窗创建房间），其余是布局容器或表头。四处已改成语义标签，并压掉 h3 默认外边距避免间距翻倍；复测通知页为 H2:通知 / H3:当前通知，右栏为 H3:在线好友。护栏同步登记这三处，并把判据从「只向后找 h2-h4」改成「容器自身是标题标签也算」——否则 <h3 class="nt-sec"> 这种写法会被误判。
+
+标题语义化补全（本轮）：逐视图统计 h1-h4，20 个视图都有 h2，其中 charts / report / tools / settings 有 h3 子标题。发现两处遗留：周报里仍写「游玩世界 Top」「同屏伙伴 Top」（上一轮只改了图表页），已改为「排行」；占位视图的标题原是无语义 div，已改 h2，复测读屏可在该提示上按标题跳转。
+
+错误态护栏从手工名单升级为自动发现（本轮）：原 FIXED 名单登记 13 个组件，而实际声明 loadErr 的有 20 个 —— 漏掉的 6 个（AvatarDialog / AnnouncementsView / EventsView / GroupsView / ModerationView / XWorldsView）永远不会被这套判据检查。新增自动发现断言：凡脚本里有 loadErr，模板就必须用到它；独立复核 20 个组件全部通过。变异自证：把 AnnouncementsView 模板里全部 loadErr 替换掉 → 判据变红（只替换第一个时仍绿，因为模板里有两处引用）。
+
+工具名护栏从 4 个硬编码名升级为全量动态提取（本轮）：原判据只列了 rate_world / mark_world_visited / get_weekly_report / scan_new_worlds 四个名字，而后端实际声明 43 个带下划线的工具名 —— 换个名字写进模板就漏。改为从 core/tools 与 plugins 源码里正则提取全部工具名再扫模板；用「兜底名单里没有」的 get_companions 做变异，判据立即变红，证明动态提取确实生效。全量扫描结果：43 个名字在前端模板中出现 0 次。\n\n界面提示的可操作化（实测发现）：推荐页空态原文写「可先 rate_world / mark_world_visited 积累反馈」——那两个是后端工具名，界面上并没有叫这个名字的按钮（实际是「喜欢」和「标记已逛」），用户照着提示在页面上找不到任何可点的东西。已改为描述实际动作，并由 no-tool-names-in-ui.test.js 禁止模板里出现工具名。
+
+空态提示里的页面名与侧栏一致（实测发现）：收藏页空态原文写「在 Worlds 页点 ☆ 收藏」、模型空态写「在 Avatars 页点 ☆ 收藏」，而侧栏里这两页分别叫「足迹」「模型」——用户按提示找不到页面。已改为「在「足迹」页」「在「模型」页」，模型空态同时补了「去「模型」页」按钮。图表页标题的「Top」「UTC 小时」也改为「活跃好友排行」「世界时 UTC」。
+
+计数缺失时的兜底（实测发现）：群组页读作「共 undefined 个 · 点击打开群组详情」、X 推荐页读作「… · 共 undefined 个」——都是把后端未返回的计数字段直接拼进模板。已改为 `Number.isFinite(Number(...))` 守卫；计数缺失时群组页只显示「点击打开群组详情」，X 页不显示「共 N 个」这一截。
+
+页脚中英混排（实测）：页脚原读作「AUTH ACT WS — SSE connected DB 0 运行 0 秒 24H REMOTE SERVICE」，同一行四个英文标签加一个英文状态值，只有「运行 N 秒」是中文。已把 SSE→实时流、connected/reconnecting→已连接/重连中、24H REMOTE SERVICE→24 小时常驻服务；AUTH / WS / DB 三个技术缩写保留。复测页脚为「AUTH ACT WS — 实时流 已连接 DB 0 运行 0 秒 24 小时常驻服务」。
+
+PrimeVue 内置文案本地化（实测 + 源码核对）：中文界面里抽屉关闭按钮的 aria-label 原本是英文 `Close`，读屏念英文。根因是 Drawer 的 closeAriaLabel 读 `config.locale.aria.close`，不是顶层 `close` 键 —— 只覆盖顶层实测仍显示 Close。已在 main.js 同时给出顶层与 aria 两层中文文案，复测 label 变为 `关闭`。
+
+SSE 断线自愈实测（本地构建，Chromium，服务端每 3 秒主动断开一次）：9 秒内 /api/dashboard/stream 的请求条数从 0 增到 2，说明 EventSource 在服务端断开后自动重连；重连完成后界面状态文本回到 `connected`（App.vue 的 sseText/sseDot 依 store.sseStatus 切换，断开瞬间显示 reconnecting 并配 warn 色点）。
+
+筛选条件持久化实测（本地构建，Chromium）：世界页把排序切到「次数」后 localStorage 写入 `ws_sort=visits`，整页刷新后仍读到 `visits` 且「次数」chip 保持 active ⇒ usePersistedRef 的读写闭环成立。用同一机制持久化的还有足迹天数、相册「只看收藏」、收藏夹选择、日志来源/类别/级别等。
+
+并发刷新的重入保护实测（本地构建，Chromium，bootstrap 接口故意延迟 1.5 秒）：首屏 1 次 bootstrap；连点刷新 3 次只新增 1 次请求（累计 2 次），说明 `refresh()` 的 `if (refreshing.value) return` 生效，连点不会叠加并发加载。
+
+不可逆操作的二次确认（源码核对）：6 处云端不可逆调用点（取消收藏世界/模型/好友、删除相册照片、删除画廊图片、解除屏蔽、移除博主）全部在调用前 `await confirm(`；`tracked/remove` 属本地软删除，按约定不需要确认。新增 destructive-needs-confirm.test.js 覆盖，去掉任一处确认都会变红。
+
+200 好友规模下的渲染开销（本地构建，Chromium）：DOMContentLoaded 263ms、load 300ms、first-paint 156ms、first-contentful-paint 304ms；移动端 390px 下根元素横向溢出 0。桌面首屏 DOM 节点 240 个，好友页渲染后仍保持轻量（列表按分组折叠，离线 200 人只渲染分组标题一行）。
+
+两套主题的文本对比度实测（本地构建，Chromium，逐元素取实际渲染色与最近的不透明背景）：深色下 19 个视图、浅色下 7 个视图，按 WCAG（正文 4.5:1、大字 3:1）检查，未达标的元素数为 0。此前 theme-contrast-aa.test.js 只比对令牌数值，这里补的是真实渲染结果。
+
+极端长文本压测（本地构建，Chromium）：用 30 段重复中文名（约 120 字）、200 字符无分隔 URL、60 字符世界 id 作夹具，在 360px 与 320px 两档宽度逐视图扫描主区内所有元素是否越过右缘（排除自身可横向滚动的容器）：8 个视图全部 0 处越界，根元素横向溢出 0。
+
+慢请求下的加载态实测（本地构建，Chromium，接口故意延迟 6 秒）：首次进入时因整页数据在启动阶段并发拉取，采样点落在返回之后；改用「切走再切回」重新挂载后，连续 10 次采样（间隔 400ms）在请求飞行期间 spinner 恒为 true、空态恒为 false，说明 `v-if="loading && !worlds"` 的加载分支确实生效。好友世界记录段另有独立的「加载中…」分支（`fws === null`），失败时保留旧值并 toast 报错。切换 7/30/90 天各只发一次请求（delta=1），按钮与 watch 没有重复触发。切换 7/30/90 天各只发一次请求（delta=1），按钮与 watch 没有重复触发。
+
+写操作连点保护（源码扫描）：所有含 `await post(` 的异步函数共 26 处，其中 23 处原本就有守卫；补了三处——UserDialog.openJoin（加入请求）、AvatarsView.toggleFav（同一模型飞行期间拒绝二次点击）、XWorldsView.addCreator（重复添加博主）。三处都在 finally 里释放守卫，失败后不会永久禁用。
+
+深链接与 id 唯一性实测（本地构建，Chromium）：`#view=nonexistent-page` 会渲染「不是有效页面」的提示并指向左侧导航，不是空白主区；`#view=feed&filter=bogus,online&fav=1` 里未知筛选项被忽略、只激活已知的「上线」；20 个视图逐页统计 DOM id，重复 id 数为 0。
+
+定时器清理实测（本地构建，Chromium）：进入「房间玩家」后 player-list 请求计数为 1；切到好友页并等待 35 秒（超过 30 秒刷新周期）后仍为 1，delta=0 ⇒ 视图卸载时 `clearInterval` 生效，离开页面不会继续轮询。日志页与通知页的定时器同样成对；store 里那条 120 秒全量校准定时器由 `__dataStarted` 门保证只创建一次，属应用级常驻，不是泄漏。
+
+异步失败可见性（源码扫描）：views/components/composables/store 里含 await 的异步函数共 60 处，除网络层 api.js（有意向上抛，由调用方呈现）与 seq-guard 注释里的用法示例外，全部有 try/catch。扫出两处真实缺口：RightBar.vue 的 setStatus（无人调用的死代码，已删）与 App.vue 的 onToggleNotify（点击入口无兜底，已补，失败时 toast 报错）。
+
+触控目标尺寸实测（本地构建，Chromium，390×844 移动视口）：19 个视图加上桌面导航与移动底栏的全部 button / [role=button] / a[href] 逐个量取，没有任何目标小于 24×24 CSS 像素。
+
+「减少动效」偏好：全局有 `@media (prefers-reduced-motion: reduce)` 把 animation/transition 压到 0.01ms 并关闭视图淡入，另有按钮按下位移的对应规则；本环境的 CDP 媒体模拟对该偏好不生效（matchMedia 恒 false，与之前 prefers-color-scheme 同一限制），因此这一项由 reduced-motion-global.test.js 与 press-feedback-everywhere.test.js 的源码判据覆盖。
+
+空态出口实测（本地构建，Chromium）：跨 20 个视图清点 `.empty` 块，24 处空态里原先没有任何按钮。三处文案明明写了下一步却无入口，已各自补上——收藏页「去 Worlds 页」（点击后 hash 变为 #view=worlds）、世界页「去动态页看看」/筛选无结果时「清除筛选」、追踪页「添加追踪」。复测三处 hasBtn 均为 true，按钮文案分别为「去动态页看看」「去 Worlds 页」「添加追踪」。
+
+表单控件可访问名实测（本地构建，Chromium）：设置页 8 个控件、其余 20 个视图的全部 input/textarea/select 逐个用「aria-label → label[for] → aria-labelledby → 包裹 label → placeholder」链计算可及名，结果全部非空；唯一没有名字的是 PrintsView 的文件输入，它带 aria-hidden="true"（由可见按钮代劳），属正确做法。
+
+地标区域实测（本地构建，Chromium）：桌面 `main` + `nav[aria-label=主导航]`（23 个按钮）+ `aside[aria-label=好友侧栏]`；移动 390px 下同时存在 `nav[aria-label=主导航]` 与 `nav[aria-label=底部导航]`（5 个按钮），根元素溢出 0。移动底栏原先是无名 `div`，读屏会出现两个「导航区域」无法区分。
+
+弹窗可访问名实测（本地构建，Chromium）：用 `#header` 插槽替换头部的 UserDialog / WorldDialog，`aria-labelledby` 原本指向 `.p-dialog-header` 的 id，但插槽替换后那个 id 落不到任何元素（实测 `pv_id_13_header` 对应的 header 元素 id 为空 ⇒ 读屏只报「对话框」）。现两处都显式指定 `aria-labelledby` 指向真实名字元素，复测用户弹窗的可及名解析为「示例用户」（resolved=true）。
+
+焦点环粗细实测（本地构建，Chromium，真实 Tab 采样）：修复前 PrimeVue 按钮是 1px、导航按钮是 2px；补 `html:root .p-button:focus-visible` 后多次 Tab 采样的 outlineWidth 全为 2px（skip-link、四个工具按钮、5 个导航项）。根因是 Aura preset 里同名规则的注入顺序在本文件之后。
+
+主题三态实测（本地构建，Chromium）：依次点「浅色 / 深色 / 跟随系统」后 html class 与 dataset.theme 分别为（无 / light）、（app-dark / dark）、（无 / light），localStorage.vrc.theme 依次为 light / dark / system，持久化与即时生效一致。system 档下 CDP 的 prefers-color-scheme 模拟在本环境未生效（matchMedia 恒 false），该分支改由 theme-tristate.test.js 的 6 条用例覆盖（含 bindSystemWatcher 只在 system 时响应）。
+
+键盘焦点往返实测（本地构建，Chromium）：Ctrl+K 打开快速搜索 → 焦点进入弹窗；Esc 关闭后焦点回到打开前的按钮（restored=true）。已有的 store-focus-restore.test.js 7 条用例覆盖嵌套弹窗逐层归还。页面级局部弹窗接着补了两处：BOOTH 详情的关闭后焦点落回 body（已修，实测 restored=true），相册预览弹窗同款（已修，真实 Esc 后 activeElement 为 .pr-cardbtn 且在主区内）。PrimeVue 的 after-hide 之后还会把焦点摆回弹窗 Close，归还必须延一帧。快速搜索原先只翻转布尔值、不压栈，归还依赖库的偶然行为；已改为 store 提供 openQuickSearch / closeQuickSearch（打开时压栈），组件 @after-hide 下一帧归还，实测关闭后 activeElement 的 aria-label 为「快速搜索」。
+
+分时柱状图实测（本地构建 + 合成数据）：峰值 21 点柱高 62px、3 次的柱子 21px（比值 0.34，与 3/9=0.33 一致），零值柱 1px 不冒充数据；刻度只渲染 00/06/12/18 四处；刻度、提示、同屏伙伴标签、统计标签的对比度检查 0 处低于 AA。
+
+「上线规律」补上按小时的活跃次数柱状图（24 格、缺失小时补零、峰值高亮），数据取自后端已有的 hourly 字段。用本地生产构建和合成数据在 Chromium 中核对 320、360、768、1280 四档宽度：日期列宽恒为 33 像素、页面与主区横向溢出为 0、柱状图恒为 24 格且只有 21 点带峰值标记；峰值柱取自强调色 rgb(124,58,237)，其余柱为 rgb(220,220,225)，刻度只显示 00/06/12/18。happy-dom 不注入 scoped 样式，日期列宽这类断言只放在浏览器实测里。
+
+周报「群组活动」按群组合并逐次进入记录，显示进入条数、涉及世界数和成员数。
+
+「平均间隔」「最长间隔」在只有一天活跃时显示破折号而不是「0 天」，有间隔时保留一位小数。
 
 ## 当前目标
 
@@ -1009,3 +1396,53 @@ status；`user-update + trust_level` 也是 status ⇒ `trustLevel` 只认 `frie
 - 设置页「动态状态」卡片新增 **模式**（整段覆盖 / 保留我写的正文、只在结尾加后缀）与 **分隔符** 两个控件；模板输入框在 suffix 模式下标注为「后缀文本模板」，并说明超长时先截正文保计数。
 - 后端：`POST /api/dashboard/dynamic-status` 透传 `mode` / `separator` 到 `dashboard.dynamicStatusSet`（校验：mode ∈ fixed|suffix）。
 - 现象对照：旧实现下使用者在 VRChat 里手输的状态会被整段覆盖 ⇒ 新模式的动机；详见 `docs/history/2026-10.md` 同日条目。
+
+## 2026-12-18 全仓审计修复与 `social-insights` 插件上线
+
+由 AI Agent 协作完成基于 `origin/main`（同步对照 `upstream/main`）的全面可靠性、安全与内存边界审计修复，并新增官方插件 `plugins/official/social-insights/`：
+
+- **Core 与运行时修复**：
+  - `vrchat-api.js`：移除 cookie 落盘 `catch` 中无 `mode` 的降级写入，改用 `getLogger('api')` 告警并强制父目录 `0o700` 与 POSIX `0o600` 校验。
+  - `core/http-server.js`：为 `sessions` Map 增加 TTL 与 LRU 上限清理、`DELETE /mcp` 主动注销会话，并为 `POST /mcp` 增加请求体大小上限（超限返回 413）。
+  - `core/status-sync.js`：`suffixPattern()` 补齐中文占位符 `{总在线}` / `{web在线}` / `{非web在线}`，消除 `suffix` 模式下重复追加后缀的缺陷。
+  - `core/plugin-loader.js` & `start-monitor.js`：新增 `PluginLoader.unloadAll()` 并在 `shutdown()` 阶段统一卸载释放插件资源；为定时任务补齐并发互斥锁，并在好友删除与在线对账时清理 `lastOnlineAt`。
+  - `core/otp-fetcher.js`：以无外壳 `execFileSync` 参数数组替代 `execSync` 字符串拼接。
+  - `core/dashboard-services.js`：为 `worldFetchCooldown`、`worldUnavailable`、`userProfileCache`、`_lastAvatarCache` 与 `loader._avatarNameCache` 增加过期清理与容量上限。
+  - `core/notify-channels.js` & `core/fetch-x-worlds.js`：补齐 Webhook 与 X 抓取/短链解析外部调用 `extLog` 留痕及真实耗时统计；桌面通知改用异步 `execFile`；Playwright `stateFile` 强制 `0o700` 目录与 `0o600` 权限；`core/safe-mode.js` 补入 4 个群组破坏性工具；`package.json` 将 `ws` 下限对齐至 `^8.23.1`。
+- **官方插件修复（契约 v1.3 巡检）**：
+  - `plugins/official/events/index.js`：增加 `disposed` 守卫防止热重载后孤儿定时器循环；`tryFetchWithProxy`/`httpGet` 显式区分 `RLVRC` 与 `GoogleCalendar` 服务归因；`shortcodeToGroupId` 增加超时与 `extLog` 留痕。
+  - `plugins/official/presence-status/index.js`：为轮询与手动同步增加互斥锁及 `disposed` 守卫，防止并发竞争与卸载后写入。
+  - `plugins/official/x-creators/index.js` & `plugins/official/friend-removals/index.js`：`x_remove_creator` 补充 `destructive: true`；好友移除历史分页在命中 `since` 时间下界后提前停止翻页。
+- **Web Dashboard 服务端与前端修复**：
+  - 服务端：`image-proxy.js` 先查内存缓存再读盘、以 FIFO 等待队列替代 120ms 轮询并定时清理过期磁盘缓存；`index.js` 追踪 SSE 连接并在 `dispose()` 统一关闭；各路由缓存统一通过 `setBoundedMap` 限容；`/api/dashboard/notifications/count` 失败时返回 502 错误状态而非静默 `{ count: 0 }`。
+  - 前端：`InstanceDialog.vue` 与 `PlayersView.vue` 改用 `avatarLabel(...)` 避免 `<Avatar>` `label > image` 优先级遮挡头像；`InstanceDialog`、`QuickSearch`、`PrintsView`、`BoothView`、`GroupDialog` 补齐 `createSeqGuard` 与错误显式呈现（`PrintsView` 切页不再被 `loading` 互斥吞掉）；移除 `BoothView`/`PrintsView`/`GroupsView` `catch` 块中清空已有结果的写法，限定 `api.js` `cacheMap` 容量，并同步清理 `test/frontend-catch-guard.test.mjs` 中已解决的基线条目与 Vitest 路径/换行符兼容问题；重建单文件前端产物 `ui/dist/index.html`（不入库）。
+- **新增官方插件 `plugins/official/social-insights/`**：
+  - 基于 Plugin Contract v1.3 实现 `get_dormant_friends`、`find_best_meetup_window`、`upsert_friend_reminder`、`get_friend_reminders`、`delete_friend_reminder`（标注 `destructive: true`）与 `socialInsights.onlineReminders` 服务，并同步更新 `core/tool-order.json`、`skills/vrc-monitor-agent/SKILL.md`、`AGENTS.md` 与 `ARCHITECTURE.md`。
+- **验证**：核心与插件单测（含新增回归套件）、注册表与存储快照校验、安全模式与鉴权守卫、`check-doc-drift.py --json`（零漂移）、`check-deident.mjs`、Dashboard 前端单测与单文件构建均已运行验证（具体用例数随仓库演进而变，不写死在此处）。
+
+## 2026-12-18 Web Dashboard 请求超时卡死修复与非好友追踪 / 移动端动态视图重构
+
+针对线上访问出现的请求阻塞超时、图片代理并发饥饿与移动端/追踪视图可用性问题，AI Agent 完成前后端根因修复、第一性原理视图重构及对应回归测试加固：
+
+- **请求超时与并发卡死根因修复**：
+  - `plugins/official/web-dashboard/ui/src/store.js`：为 `loadMoreFeed()` 引入批次上限（`maxBatches` 默认 `6`）与事件总量上限（`maxTotalEvents` 默认 `600`，手动「继续向前查找」放宽本轮上限），防止稀有筛选触发无界翻页扫库；新增 `feedScanCapped`、`feedScannedCount`、`feedMoreError` 状态及 `cancelFeedLoad()` 序列号取消机制，离开视图或切换筛选时使滞后响应失效并复位加载态。
+  - `plugins/official/web-dashboard/server/routes/image-proxy.js`：将回源并发限制提升至 `MAX_INFLIGHT = 8`（等待队列上限 `MAX_WAIT_QUEUE = 48`）、单次上游超时收紧为 `FETCH_TIMEOUT_MS = 5000`、移除逐请求指数退避重放，并新增同 URL 并发去重（`inflightFetches`）、失败/超时 `60s` 负缓存（`NEG_TTL = 60_000`，上限 `500`）与客户端断开连接 `req`/`res` `close` 事件中止等待与上游请求。
+  - `plugins/official/web-dashboard/ui/src/main.js`：移除全局图片 `error` 事件中的 `setTimeout(..., 500)` 客户端重试风暴，改为基于 `data-img-proxied` 的单次代理重写。
+  - `plugins/official/web-dashboard/ui/src/App.vue`：基于 `matchMedia('(min-width: 1281px)')` 与 `v-if="store.friendsOpen"` 确保桌面右侧栏与移动端抽屉仅挂载单个 `<RightBar>` 实例，消除重复定时轮询与列表 DOM 翻倍。
+  - `plugins/official/web-dashboard/ui/src/views/FavoritesView.vue`：引入 `PAGE_SIZE = 36` 增量切片渲染与 `IntersectionObserver` 哨兵自动/手动展开，避免百余收藏条目同时挂载引发图片代理突发洪峰。
+- **核心视图第一性原理重构**：
+  - `plugins/official/web-dashboard/ui/src/views/TrackedView.vue`：重构为桌面端双栏工作台（左侧搜索/筛选/排序名单栏 + 右侧复用 `DefineInspector` 详情工作台）与移动端右侧 `<Drawer>` 详情抽屉，集成行内可编辑备注卡片与头像/简介/状态/位置可视化前后变动对比时间线。
+  - `plugins/official/web-dashboard/ui/src/views/FeedView.vue`：引入移动优先紧凑顶栏、单行横向滚动快捷筛选条、已激活高级筛选胶囊与底部 `<Drawer>` 筛选面板；为桌面时间线行与移动端卡片提供统一点击展开详情（`UiFactList` + 快捷操作）及触达扫描上限时的「继续向前查找」引导横幅；同步更新 `test/uicon-rule-toplevel.test.mjs` 适配重构后的 `.fv-uicon` 规则守卫。
+- **新增测试与验证**：新增 `ui/src/__tests__/store-feed-cap.test.js`、`ui/src/__tests__/tracked-and-feed-redesign.test.js` 与 `test/image-proxy-resilience.test.mjs`；UI Vitest、UI 单文件构建、根目录全量单测与 CI 漂移/脱敏/格式门禁均通过。
+
+
+## 2026-12-18 Web Dashboard 五层全栈性能优化
+
+围绕 SQLite 存储引擎、核心服务层、插件持久化缓存、HTTP 传输与 Vue 3 前端交互完成五层全栈性能优化：
+
+- **Layer 1 — SQLite 引擎调优与复合索引（`core/storage.js`）**：开启 `PRAGMA synchronous = NORMAL`、`cache_size = -65536`（64MB）、`mmap_size = 268435456`（256MB）、`temp_store = MEMORY` 及启动期 `PRAGMA optimize`；新增三组高频复合索引 `idx_events_type_subtype_time(type, content_subtype, created_at DESC)`、`idx_events_user_type_id(user_id, type, id DESC)`、`idx_events_created_type_user(created_at, type, user_id)`；引入容量 256 的预编译语句 LRU 缓存（`_stmtCache`）并在 `close()` 时清理。
+- **Layer 2 — 核心服务 N+1 消除与水位线记忆化（`core/dashboard-services.js`）**：`dashboard.events` 复用 `content_subtype` 生成列走索引过滤、按需懒加载 `invitem:*`、将 `previousLocationOf` 改为带 `prevLocLRU`（4000 条）的轻量查询、将好友头像历史回填改为增量追赶时间线（`iconTimelineCache` + 二分查找）；为 `eventsRange`、`unfilteredTotal`、`hotEventsPageCache`、`stats`、`friendWorldStats`、`recentWorlds`、`activityHeatmap`、`gameSessions` 与 `trackedNonFriends` 建立基于事件/追踪水位线与异步回填版本号（`eventsMetaRev` / `trackedWatermark`）的有界内存记忆化，避免陈旧缓存屏蔽后台世界名预热或权威好友表变更。
+- **Layer 3 — 持久化 SQLite SWR 缓存与并发合并（`plugins/official/web-dashboard/server/state.js`、`index.js`、`routes/favorites.js`、`routes/avatars.js`、`routes/social.js`）**：通过 `attachPersistentCache` 将 `plg_web-dashboard_cache` 接入核心缓存读写并跨重启持久化恢复；为 `weeklyReport`、`coPlay`、`favorites`、`avatars`、`prints`、`gallery`、`myGroups`、`moderation`、`recentWorlds`、`stats`、`activityHeatmap`、`tracked`、`friendWorldStats` 等高成本路由统一接入 `singleflight` 并发去重与 SWR 后台静默刷新。
+- **Layer 4 — HTTP 传输压缩优化（`plugins/official/web-dashboard/server/http.js`）**：`sendHtml` 优先协商 Brotli `br`（`BROTLI_PARAM_QUALITY: 6`）并兼容 `gzip`（`level: 9`）与 `Vary: Accept-Encoding` + `ETag` `304` 校验；`sendJson` 将压缩级别调优为 `gzip level: 1` 降低同步压缩 CPU 耗时。
+- **Layer 5 — 前端视图保活与请求/渲染去抖（`plugins/official/web-dashboard/ui/src/`）**：`App.vue` 通过 `<KeepAlive :max="8">` 缓存最近访问视图实例并同步 `main.js` 全局 `route` 导航钩子；`store.js` 移除 `setView` 切换节流延迟并保持并发安全；`api.js` 为 `GET` 请求增加 `inFlightGets` 并发去重；`FeedView.vue` 将滚动监听器标记为 `{ passive: true }`，`style.css` 对 `.fv-row` / `.ev-mcard` / `.fc` / `.wc` 等高频长列表卡片启用 `content-visibility: auto`。
+- **测试与护栏同步**：新增 `test/perf-storage-and-cache.test.mjs` 与 `ui/src/__tests__/perf-frontend.test.js`，更新 `test/dashboard-http-etag.test.mjs` 同时覆盖 `gzip` 与 `br` 的 `304` 协商路径。
