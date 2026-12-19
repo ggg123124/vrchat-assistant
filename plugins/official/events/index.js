@@ -85,10 +85,13 @@ function httpRequest(url, { headers = {}, method = 'GET', body = null, timeoutMs
   });
 }
 
-function tryFetchWithProxy(url, opts = {}) {
+export function tryFetchWithProxy(url, opts = {}) {
   const proxy = resolveProxy();
   const errors = [];
   const startedAt = Date.now();
+  const service = opts.service || 'GoogleCalendar';
+  const op = opts.op || '抓取日历数据';
+  const logger = opts.extLog !== undefined ? opts.extLog : extLog;
   return (async () => {
     if (proxy) {
       try {
@@ -97,7 +100,7 @@ function tryFetchWithProxy(url, opts = {}) {
       } catch (e) {
         errors.push(`代理(${proxy})失败: ${e.code || e.message}`);
         // 降级留痕：代理通道失败 → 回退直连（INFO + ops_log）
-        extLog?.fallback?.('GoogleCalendar', '代理通道抓取', `代理(${proxy})失败，回退直连：${e.code || e.message}`);
+        logger?.fallback?.(service, '代理通道抓取', `代理(${proxy})失败，回退直连：${e.code || e.message}`);
       }
     }
     // 直连（无代理配置，或代理失败回退）
@@ -107,27 +110,62 @@ function tryFetchWithProxy(url, opts = {}) {
     const err = new Error(errors.join('；'));
     err.code = 'FETCH_FAILED';
     // 失败留痕：全部通道失败（WARN + ops_log）
-    extLog?.failure?.('GoogleCalendar', '抓取日历数据', err, { durationMs: Date.now() - startedAt });
+    logger?.failure?.(service, op, err, { durationMs: Date.now() - startedAt });
     throw err;
   })();
 }
 
-async function httpGet(url, opts = {}) {
+export async function httpGet(url, opts = {}) {
   // 统一入口：JSON 源自动 parse，HTML 源返回文本。
   const startedAt = Date.now();
-  const r = await tryFetchWithProxy(url, { timeoutMs: opts.timeoutMs || 20000 });
+  const service = opts.service || 'GoogleCalendar';
+  const op = opts.op || '抓取日历数据';
+  const logger = opts.extLog !== undefined ? opts.extLog : extLog;
+  const r = await tryFetchWithProxy(url, { ...opts, timeoutMs: opts.timeoutMs || 20000 });
   if (r.status < 200 || r.status >= 300) {
     const err = new Error(`HTTP ${r.status}: ${url}`);
-    extLog?.failure?.('GoogleCalendar', '抓取日历数据', err, { durationMs: Date.now() - startedAt });
+    logger?.failure?.(service, op, err, { durationMs: Date.now() - startedAt });
     throw err;
   }
-  extLog?.success?.('GoogleCalendar', '抓取日历数据', { durationMs: Date.now() - startedAt });
+  logger?.success?.(service, op, { durationMs: Date.now() - startedAt });
   const ct = String(r.headers['content-type'] || '');
   try {
     return ct.includes('json') ? JSON.parse(r.body) : r.body;
   } catch {
     return r.body;
   }
+}
+
+export async function resolveShortcodeToGroupId(shortcode, { extLog: logger, log } = {}) {
+  const startedAt = Date.now();
+  const op = `反查短码 ${shortcode}`;
+  try {
+    const resp = await fetch(
+      `https://vrchat.com/api/1/groups/redirect/${encodeURIComponent(shortcode)}`,
+      {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(6000),
+        headers: { 'User-Agent': 'vrc-monitor-events-plugin/1.0' },
+      }
+    );
+    if (resp && resp.status >= 300 && resp.status < 400) {
+      const loc = resp.headers.get('location') || '';
+      const m = loc.match(/(grp_[a-f0-9-]+)/);
+      if (m) {
+        logger?.success?.('VRChatWeb', op, { durationMs: Date.now() - startedAt });
+        return m[1];
+      }
+      logger?.fallback?.('VRChatWeb', op, `redirect location 未含 groupId (${resp.status})`);
+      return null;
+    }
+    const err = new Error(`HTTP ${resp ? resp.status : 'unknown'}`);
+    if (logger?.failure) logger.failure('VRChatWeb', op, err, { durationMs: Date.now() - startedAt });
+    else log?.(`[events] ${op} 失败: ${err.message}`);
+  } catch (e) {
+    if (logger?.failure) logger.failure('VRChatWeb', op, e, { durationMs: Date.now() - startedAt });
+    else log?.(`[events] ${op} 失败: ${e?.message || e}`);
+  }
+  return null;
 }
 
 export default function register(api) {
@@ -282,7 +320,11 @@ export default function register(api) {
   // ════════════ 数据源 2：RLVRC（中文，JSON API）════════════
   async function collectRlvrc() {
     try {
-      const d = await httpGet('https://api.rlvrc.cn/calendar/vrc/get/events/v1');
+      const d = await httpGet('https://api.rlvrc.cn/calendar/vrc/get/events/v1', {
+        service: 'RLVRC',
+        op: '抓取 RLVRC 活动',
+        extLog: api.extLog || null,
+      });
       const out = [];
       for (const k of ['Activity', 'RecentActivity']) {
         for (const e of (d[k] || [])) {
@@ -317,7 +359,11 @@ export default function register(api) {
           + `&timeMin=${minDate}T00:00:00Z&timeMax=${maxDate}T00:00:00Z`
           + '&singleEvents=true&orderBy=startTime&maxResults=250';
         if (pageToken) url += `&pageToken=${encodeURIComponent(pageToken)}`;
-        const d = await httpGet(url);
+        const d = await httpGet(url, {
+          service: 'GoogleCalendar',
+          op: `抓取日历(${src})`,
+          extLog: api.extLog || null,
+        });
         items.push(...(d.items || []));
         pageToken = d.nextPageToken || null;
         if (!pageToken) break;
@@ -366,23 +412,7 @@ export default function register(api) {
   // 注意：api.vrchat.fetch 会因 302 抛错且不透出 location，故用 Node 内置 fetch（§7 允许）
   // 直接打 redirect 端点抓 Location，随后 group 详情/热度仍经 api.vrchat.fetch（登录态+限流）。
   async function shortcodeToGroupId(shortcode) {
-    try {
-      const controller = new AbortController();
-      const t = setTimeout(() => controller.abort(), 6000); // 单次反查超时，防挂死整个挖掘循环
-      let resp;
-      try {
-        resp = await fetch(
-          `https://vrchat.com/api/1/groups/redirect/${encodeURIComponent(shortcode)}`,
-          { redirect: 'manual', signal: controller.signal, headers: { 'User-Agent': 'vrc-monitor-events-plugin/1.0' } }
-        );
-      } finally { clearTimeout(t); }
-      if (resp && resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get('location') || '';
-        const m = loc.match(/(grp_[a-f0-9-]+)/);
-        if (m) return m[1];
-      }
-    } catch (e) {}
-    return null;
+    return resolveShortcodeToGroupId(shortcode, { extLog: api.extLog, log: api.log });
   }
 
   async function resolveVrcGroup(shortcode) {
@@ -904,34 +934,50 @@ export default function register(api) {
     } catch { return null; }
   }
 
+  let disposed = false;
+  let dailyTimer = null;
+
   async function runDailyRefresh() {
+    if (disposed) return;
     const status = isSelfOnline();
+    if (disposed) return;
     if (status !== false) {
       api.log(status === true
         ? '⏳ 每日活动刷新：检测到仍在 VRChat 在线，推迟 30 分钟'
         : '⏳ 每日活动刷新：无法确认离线（可能仍在线/暂无位置记录），保守推迟 30 分钟');
-      scheduleDailyRefresh(30 * 60 * 1000);
+      if (!disposed) scheduleDailyRefresh(30 * 60 * 1000);
       return;
     }
     // status === false 表示明确离线，直接重挖三个窗口并落库
     api.log('[夜间] 每日活动刷新：玩家离线，开始重挖社区活动');
     try {
       for (const window of ['week', 'month', 'tonight']) {
+        if (disposed) return;
         await api.tools.call('fetch_community_events', { window, maxMine: 30 });
       }
+      if (disposed) return;
       cleanupStaleEvents();
     } catch (e) {
+      if (disposed) return;
       api.log(`每日活动刷新失败: ${e.message}`);
     }
     // 下一次固定在明天同一时间附近（+0~30min 随机抖动，避免所有实例同一秒打外部源）
-    scheduleDailyRefresh(24 * 60 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000));
+    if (!disposed) {
+      scheduleDailyRefresh(24 * 60 * 60 * 1000 + Math.floor(Math.random() * 30 * 60 * 1000));
+    }
   }
 
-  let dailyTimer = null;
   function scheduleDailyRefresh(delayMs) {
-    if (dailyTimer) clearTimeout(dailyTimer);
-    dailyTimer = setTimeout(() => runDailyRefresh().catch(() => {}), delayMs);
-    dailyTimer.unref();
+    if (disposed) return;
+    if (dailyTimer) {
+      clearTimeout(dailyTimer);
+      dailyTimer = null;
+    }
+    dailyTimer = setTimeout(() => {
+      if (disposed) return;
+      runDailyRefresh().catch(() => {});
+    }, delayMs);
+    if (typeof dailyTimer.unref === 'function') dailyTimer.unref();
   }
 
   // ════════════ 配置工具：Google Calendar API Key（使用者的 key，存数据库）════════════
@@ -1025,7 +1071,12 @@ export default function register(api) {
   scheduleDailyRefresh(FIRST_DELAY_MS);
 
   return function dispose() {
-    if (dailyTimer) clearTimeout(dailyTimer);
+    disposed = true;
+    if (dailyTimer) {
+      clearTimeout(dailyTimer);
+      dailyTimer = null;
+    }
+    if (extLog === (api.extLog || null)) extLog = null;
     api.log('events 插件卸载');
   };
 }

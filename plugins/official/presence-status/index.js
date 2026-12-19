@@ -149,17 +149,24 @@ function isOurText(current, expected) {
     return me;
   }
 
+  let disposed = false;
+  let syncing = false;
+  let inFlightPromise = null;
+
   /** 写入自定义状态文字（只改 statusDescription，status 种类原样保留） */
   async function putDescription(me, text) {
+    if (disposed) return false;
     await api.vrchat.fetch(`/users/${encodeURIComponent(me.id)}`, {
       method: 'PUT',
       body: { statusDescription: text, status: me.status || 'active' },
     });
+    if (disposed) return false;
     appliedText = text;
     lastApplyAt = Date.now();
     lastError = '';
     writeRaw('lastText', text);
     writeRaw('lastAppliedAt', new Date().toISOString());
+    return true;
   }
 
   /**
@@ -168,7 +175,8 @@ function isOurText(current, expected) {
    *   出游戏 → 先捕获当前文案为 savedText（= 上次下线时的状态），再写 idleTemplate；
    *   进游戏 → 把 savedText 写回去。
    */
-  async function applyStatus({ manual = false } = {}) {
+  async function applyStatusCore({ manual = false } = {}) {
+    if (disposed) return { action: 'skipped', reason: 'disposed' };
     const config = readConfig();
     if (!config.enabled) return { action: 'skipped', reason: 'disabled' };
 
@@ -179,9 +187,11 @@ function isOurText(current, expected) {
     try {
       presence = await api.consume('dashboard.selfPresence');
     } catch (err) {
+      if (disposed) return { action: 'skipped', reason: 'disposed' };
       lastError = `consume 失败: ${err.message}`;
       return { action: 'skipped', reason: 'consume-failed', detail: lastError };
     }
+    if (disposed) return { action: 'skipped', reason: 'disposed' };
     const state = (presence && presence.state) || 'unknown';
 
     const savedText = readRaw().savedText || '';
@@ -203,6 +213,7 @@ function isOurText(current, expected) {
 
     try {
       const me = await fetchMe();
+      if (disposed) return { action: 'skipped', reason: 'disposed' };
       const current = typeof me.statusDescription === 'string' ? me.statusDescription : '';
 
       // 出游戏：先把"上次状态"捕获下来。两类不捕获：
@@ -235,7 +246,8 @@ function isOurText(current, expected) {
         return { action: 'skipped', reason: 'already-set', state };
       }
 
-      await putDescription(me, decision.text);
+      const wrote = await putDescription(me, decision.text);
+      if (!wrote || disposed) return { action: 'skipped', reason: 'disposed' };
       lastState = state;
       writeRaw('lastState', state);
       api.log(`presence-status: ${decision.action === 'restore' ? '回到游戏内，已恢复上次状态' : '已离开游戏，写入挂机文案'}（${state}）→ ${decision.text}`);
@@ -246,18 +258,49 @@ function isOurText(current, expected) {
         at: new Date().toISOString(),
       };
     } catch (err) {
+      if (disposed) return { action: 'skipped', reason: 'disposed' };
       lastError = String((err && err.message) || err);
       api.log(`presence-status: 状态描述写入失败：${lastError}`);
       return { action: 'failed', reason: 'put-failed', detail: lastError, state };
     }
   }
 
+  async function applyStatus({ manual = false } = {}) {
+    if (disposed) return { action: 'skipped', reason: 'disposed' };
+    if (syncing || inFlightPromise) {
+      if (!manual) return { action: 'skipped', reason: 'in-flight' };
+      while (syncing || inFlightPromise) {
+        if (inFlightPromise) {
+          try { await inFlightPromise; } catch {}
+        } else {
+          await Promise.resolve();
+        }
+        if (disposed) return { action: 'skipped', reason: 'disposed' };
+      }
+    }
+    syncing = true;
+    const run = (async () => {
+      try {
+        return await applyStatusCore({ manual });
+      } finally {
+        syncing = false;
+        if (inFlightPromise === run) inFlightPromise = null;
+      }
+    })();
+    inFlightPromise = run;
+    return run;
+  }
+
   let timer = null;
   function reschedule() {
     if (timer) { clearInterval(timer); timer = null; }
+    if (disposed) return;
     const config = readConfig();
     if (!config.enabled) return;
-    timer = setInterval(() => { applyStatus().catch(() => {}); }, config.pollSeconds * 1000);
+    timer = setInterval(() => {
+      if (disposed) return;
+      applyStatus().catch(() => {});
+    }, config.pollSeconds * 1000);
     if (typeof timer.unref === 'function') timer.unref();
   }
 
@@ -302,6 +345,7 @@ function isOurText(current, expected) {
     },
     destructive: false,
     handler: async (args = {}) => {
+      if (disposed) return { ok: false, error: 'plugin disposed' };
       if (args.enabled !== undefined && typeof args.enabled !== 'boolean') {
         return { ok: false, error: 'enabled 必须是 boolean' };
       }
@@ -332,12 +376,16 @@ function isOurText(current, expected) {
   });
 
   reschedule();
-  const boot = setTimeout(() => { applyStatus().catch(() => {}); }, BOOT_DELAY_MS);
+  const boot = setTimeout(() => {
+    if (disposed) return;
+    applyStatus().catch(() => {});
+  }, BOOT_DELAY_MS);
   if (typeof boot.unref === 'function') boot.unref();
 
   api.log(`presence-status: 已加载（enabled=${readConfig().enabled}，pollSeconds=${readConfig().pollSeconds}）`);
 
   return function dispose() {
+    disposed = true;
     if (timer) { clearInterval(timer); timer = null; }
     clearTimeout(boot);
   };
