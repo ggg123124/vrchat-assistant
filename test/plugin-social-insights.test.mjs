@@ -30,7 +30,7 @@ const USR_PLACEHOLDER = 'usr_01234567-0123-4123-8123-0123456789ab';
 const USR_BOB = 'usr_test_bob';
 const USR_CAROL = 'usr_test_carol';
 
-function makeMockApi(storage, { toolMocks = {} } = {}) {
+function makeMockApi(storage, { toolMocks = {}, ctxApi = null } = {}) {
   const tools = new Map();
   const services = new Map();
   const serviceOwners = new Map();
@@ -50,7 +50,13 @@ function makeMockApi(storage, { toolMocks = {} } = {}) {
   };
   const api = buildPluginApi('social-insights', {
     registry: tempRegistry,
-    ctx: { storage, httpRoutes: new Map(), healthExtras: {} },
+    // ctxApi：假 ctx.api（api.vrchat.fetch 走 ctx.api._request + ctx.rateLimiter）
+    ctx: {
+      storage,
+      httpRoutes: new Map(),
+      healthExtras: {},
+      ...(ctxApi ? { api: ctxApi, rateLimiter: { execute: async (fn) => fn() } } : {}),
+    },
     services,
     serviceOwners,
     log: (m) => logs.push(String(m)),
@@ -458,9 +464,6 @@ test('get_dormant_friends：亲密度排序、活跃/在线剔除与子工具异
             { user_id: 'usr_recent_dave', display_name: 'Dave', priority: 4 },
           ],
         }),
-        get_friend_favorite_groups: async () => {
-          throw new Error('favorites 插件未加载（模拟降级）');
-        },
         get_recent_cooplay: async () => ({
           days: 90,
           companions: [
@@ -499,7 +502,7 @@ test('get_dormant_friends：亲密度排序、活跃/在线剔除与子工具异
     assert.ok(res.friends[0].inactiveDays >= 24);
     assert.equal(res.friends[1].userId, USR_BOB);
     assert.ok(res.friends[0].closenessScore > res.friends[1].closenessScore);
-    assert.ok(res.warnings.some((w) => w.tool === 'get_friend_favorite_groups'), '子工具失败应记录降级警告');
+    assert.ok(res.warnings.some((w) => w.tool === 'favorites'), '收藏分组读取失败应记录降级警告');
     dispose();
 
     // 2) 全子工具失败/空态下的极端优雅降级（不抛错）
@@ -522,6 +525,63 @@ test('get_dormant_friends：亲密度排序、活跃/在线剔除与子工具异
       computeClosenessScore({ inWatchlist: true, watchlistPriority: 5, matchCount: 10 }) >
       computeClosenessScore({ inWatchlist: true, watchlistPriority: 1, matchCount: 0 })
     );
+  } finally {
+    try { storage.close(); } catch {}
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('get_dormant_friends：好友收藏分组信号取 /favorites 成员（inFavoriteGroup 生效，不再恒 false）', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'vrc-si-fav-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite3');
+  const storage = new Storage();
+  await storage.init(dbPath);
+
+  try {
+    const now = Date.now();
+    const isoDaysAgo = (d) => new Date(now - d * 86400000).toISOString();
+    const requestLog = [];
+    const ctxApi = {
+      _request: async (method, p) => {
+        requestLog.push(`${method} ${p}`);
+        if (p.startsWith('/favorite/groups?type=friend')) {
+          return { status: 200, data: [{ id: 'fvgrp_1', name: 'group_1', displayName: '常玩' }] };
+        }
+        if (p.startsWith('/favorites?type=friend')) {
+          if (p.includes('offset=0')) {
+            return { status: 200, data: [{ id: 'fv_1', favoriteId: USR_BOB, tags: ['group_1'] }] };
+          }
+          return { status: 200, data: [] };
+        }
+        return { status: 404, data: {} };
+      },
+    };
+    const { api, tools } = makeMockApi(storage, {
+      ctxApi,
+      toolMocks: {
+        get_online_friends: async () => ({ friends: [] }),
+        get_watchlist: async () => ({ watchlist: [] }),
+        get_recent_cooplay: async () => ({ companions: [] }),
+        get_nicknames: async () => ({ nicknames: [] }),
+        get_online_pattern: async ({ userId }) => ({ userId, displayName: 'Bob', activeDates: [], frequency: { activeDays: 1 } }),
+        get_friend_events: async () => ({ events: [{ created_at: isoDaysAgo(30), display_name: 'Bob' }] }),
+      },
+    });
+    const dispose = register(api);
+
+    const res = await tools.get('get_dormant_friends').handler({ min_inactive_days: 14 });
+    assert.equal(res.dormantCount, 1);
+    const bob = res.friends[0];
+    assert.equal(bob.userId, USR_BOB);
+    assert.equal(bob.signals.inFavoriteGroup, true, '收藏分组成员应被识别（旧实现恒 false）');
+    assert.deepEqual(bob.signals.favoriteGroups, ['常玩']);
+    assert.ok(bob.signals.sources.includes('favorite_group'));
+    assert.equal(res.sources.favoriteGroupsCount, 1);
+    assert.ok(
+      requestLog.some((r) => r.startsWith('GET /favorites?type=friend')),
+      '应实际读取 /favorites?type=friend 的成员记录'
+    );
+    dispose();
   } finally {
     try { storage.close(); } catch {}
     rmSync(tmpDir, { recursive: true, force: true });

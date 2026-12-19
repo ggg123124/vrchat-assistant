@@ -302,6 +302,48 @@ export default function register(api) {
     }
   }
 
+  /**
+   * 好友收藏分组 → 成员清单（userId → 分组显示名集合）。
+   * 取 /favorite/groups?type=friend + /favorites?type=friend（与 favorites 插件 fetchFriendGroups 同源）：
+   * `get_friend_favorite_groups` 只返回 memberCount、没有成员列表，用它取成员恒为空（收藏分组信号死路径）。
+   * 失败只记 warning 返回 null（与其它子来源一样优雅降级）。
+   */
+  async function fetchFavoriteFriendMembers(warnings) {
+    try {
+      const groupsRaw = await api.vrchat.fetch('/favorite/groups?type=friend&n=100');
+      const groups = Array.isArray(groupsRaw) ? groupsRaw : [];
+      const labelByTag = new Map();
+      for (const g of groups) {
+        if (g && g.name) labelByTag.set(g.name, g.displayName || g.name);
+      }
+      const favs = [];
+      let offset = 0;
+      for (let page = 0; page < 20; page++) {
+        const batch = await api.vrchat.fetch(`/favorites?type=friend&n=100&offset=${offset}`);
+        const rows = Array.isArray(batch) ? batch : [];
+        if (rows.length === 0) break;
+        favs.push(...rows);
+        if (rows.length < 100) break;
+        offset += rows.length;
+      }
+      const members = new Map(); // userId -> Set<分组显示名>
+      for (const f of favs) {
+        const uid = f?.favoriteId || '';
+        if (!uid) continue;
+        const tag = (f.tags || [])[0] || '';
+        const label = labelByTag.get(tag) || tag || 'favorite';
+        if (!members.has(uid)) members.set(uid, new Set());
+        members.get(uid).add(label);
+      }
+      return { totalGroups: groups.length, members };
+    } catch (err) {
+      const msg = err?.message || String(err);
+      warnings.push({ tool: 'favorites', reason: msg });
+      api.log(`[降级] 读取好友收藏分组失败: ${msg}`);
+      return null;
+    }
+  }
+
   async function handleGetDormantFriends(args = {}) {
     ensureActive();
     const minInactiveDays = clampInt(args.min_inactive_days, 14, 1, 365);
@@ -311,10 +353,10 @@ export default function register(api) {
     const warnings = [];
 
     // 1) 在线好友、关注名单、好友收藏分组、近期同屏、昵称（均允许优雅降级）
-    const [onlineRes, watchlistRes, favGroupsRes, cooplayRes, nicknamesRes] = await Promise.all([
+    const [onlineRes, watchlistRes, favMembersRes, cooplayRes, nicknamesRes] = await Promise.all([
       safeCallTool('get_online_friends', {}, warnings),
       safeCallTool('get_watchlist', {}, warnings),
-      safeCallTool('get_friend_favorite_groups', {}, warnings),
+      fetchFavoriteFriendMembers(warnings),
       safeCallTool('get_recent_cooplay', { days: Math.min(lookbackDays, 90), limit: 100 }, warnings),
       safeCallTool('get_nicknames', {}, warnings),
     ]);
@@ -364,18 +406,14 @@ export default function register(api) {
       c.sources.add('watchlist');
     }
 
-    const favGroups = Array.isArray(favGroupsRes?.groups) ? favGroupsRes.groups : [];
-    for (const g of favGroups) {
-      const members = Array.isArray(g.members) ? g.members : (Array.isArray(g.friends) ? g.friends : []);
-      for (const m of members) {
-        const uid = typeof m === 'string' ? m : (m?.userId || m?.id || m?.favoriteId);
-        if (!uid) continue;
-        const c = ensureCandidate(uid);
-        c.inFavoriteGroup = true;
-        c.favoriteGroups.push(g.displayName || g.name || g.groupId || 'favorite');
-        if (!c.displayName && m?.displayName) c.displayName = m.displayName;
-        c.sources.add('favorite_group');
+    const favMembers = favMembersRes?.members instanceof Map ? favMembersRes.members : new Map();
+    for (const [uid, labels] of favMembers) {
+      const c = ensureCandidate(uid);
+      c.inFavoriteGroup = true;
+      for (const label of labels) {
+        if (!c.favoriteGroups.includes(label)) c.favoriteGroups.push(label);
       }
+      c.sources.add('favorite_group');
     }
 
     const companions = Array.isArray(cooplayRes?.companions) ? cooplayRes.companions : [];
@@ -472,7 +510,7 @@ export default function register(api) {
       sources: {
         watchlistCount: watchlistItems.length,
         cooplayCount: companions.length,
-        favoriteGroupsCount: favGroups.length,
+        favoriteGroupsCount: favMembersRes?.totalGroups || 0,
         onlineChecked: onlineRes !== null,
       },
       warnings,
