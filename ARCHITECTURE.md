@@ -97,7 +97,7 @@ PR-2 起，系统分为四层：**底座层 → 服务层 → 插件层 → 工�
 | 层次 | 位置 | 形态 | 职责 |
 |------|------|------|------|
 | 核心域工具 | `core/tools/*.js`（auth / events / friends / instance / misc / notifications / recommend / recommend-worlds / social-write） | 每个文件默认导出 `tools` 数组（自声明 def），启动时经 `core/registry.js` 注册 | 认证、事件、好友、实例、杂项、通知、推荐等基础与核心能力 |
-| 插件域工具 | `plugins/official/*/index.js`（booth / favorites / groups / media / planet / recommend / world-kb / x-creators） | 每个插件默认导出 `register(api)`，经 `registerTool` 注册 | 按领域扩展的功能，复用核心服务 |
+| 插件域工具 | `plugins/official/*/index.js`（booth / favorites / groups / media / planet / recommend / social-insights / world-kb / x-creators 等） | 每个插件默认导出 `register(api)`，经 `registerTool` 注册 | 按领域扩展的功能，复用核心服务 |
 
 两层工具统一进入同一注册表与命名空间（工具名全局唯一），对 MCP 客户端**无差别**。
 
@@ -159,7 +159,7 @@ start-monitor.js
   ├── core/plugin-loader.js   (PluginLoader：扫描/校验/拓扑排序/热加载)
   │     └── core/plugin-api.js(buildPluginApi → 8 面 API)
   │           └── plugins/official/*（booth/favorites/groups/media/planet/recommend/
-  │                                   world-kb/x-creators，register(api)）
+  │                                   social-insights/world-kb/x-creators 等，register(api)）
   ├── core/otp-fetcher.js + core/totp.js         （认证）
   ├── core/notifier.js + core/notify-channels.js （登录状态主动通知）
   ├── core/init-db.sql / core/init-x-worlds.sql  （DDL）
@@ -207,4 +207,4 @@ start-monitor.js
 | 桌面插件 | `desktop/plugin.js` | GUI 配置入口：填写凭据、查看状态 |
 | Dashboard 后端 | `hermes-plugin/dashboard/` | `/status` `/credentials` `/doctor` 等 API 路由 |
 | Agent Skill | `skills/` | 开箱即用的 skill 文档（含 MCP 工具总纲、各能力域工作流、开发/审核规范） |
-| 官方插件 | `plugins/official/` | 8 个官方插件（booth / favorites / groups / media / planet / recommend / world-kb / x-creators），插件契约与开发的参考实现 |
+| 官方插件 | `plugins/official/` | 官方插件（含 booth / favorites / groups / media / planet / recommend / social-insights / world-kb / x-creators 等），插件契约与开发的参考实现 |

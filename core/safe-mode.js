@@ -33,6 +33,7 @@ export const DESTRUCTIVE_TOOLS = [
   'remove_from_backlog',      // 移出待逛列表（本地）
   'remove_from_watchlist',    // 移出关注名单（本地）
   'x_remove_creator',         // 移除追踪的 X 博主（本地配置）
+  'delete_friend_reminder',   // 删除好友提醒/备忘（本地插件表，不可恢复）
 ];
 
 // ── 开关判定：true / 1 / yes / on（大小写不敏感）→ 启用 ──
