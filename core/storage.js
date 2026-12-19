@@ -32,6 +32,7 @@ export class Storage {
     this.cache = new CacheStore(this);
     this.contacts = new ContactsStore(this);
     this.xWorlds = new XWorldsStore(this);
+    this._stmtCache = new Map();
   }
 
   /** @type {import('better-sqlite3').Database} */
@@ -40,10 +41,15 @@ export class Storage {
 
   async init(dbPath) {
     this.dbPath = dbPath;
+    this._stmtCache.clear();
     mkdirSync(path.dirname(dbPath), { recursive: true });
     this.db = new Database(dbPath);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
     this.db.pragma('busy_timeout = 5000');
+    this.db.pragma('cache_size = -65536');
+    try { this.db.pragma('mmap_size = 268435456'); } catch { /* ignore on unsupported fs */ }
+    this.db.pragma('temp_store = MEMORY');
 
     const ddl = readFileSync(DDL_PATH, 'utf-8');
     // 迁移：旧库表名 new_worlds → world_kb（2026-08-16 更名，幂等）
@@ -110,11 +116,14 @@ export class Storage {
         this._run(`ALTER TABLE events ADD COLUMN content_subtype TEXT GENERATED ALWAYS AS (CASE WHEN json_valid(content_json) THEN json_extract(content_json,'$.type') END) VIRTUAL`);
       }
       this._run(`CREATE INDEX IF NOT EXISTS idx_events_type_subtype ON events(type, content_subtype)`);
+      this._run(`CREATE INDEX IF NOT EXISTS idx_events_type_subtype_time ON events(type, content_subtype, created_at DESC)`);
     } catch (e) {
       // 依赖 better-sqlite3 自带的 SQLite（当前 3.53.2，远高于所需的 3.31）；
       // 真遇到不支持的环境时降级为「计数回落到全表扫描」，不阻断启动。
       log.warn(`events content_subtype 生成列/索引创建失败（计数将回落到全表扫描）: ${e.message}`);
     }
+    this._run(`CREATE INDEX IF NOT EXISTS idx_events_user_type_id ON events(user_id, type, id DESC)`);
+    this._run(`CREATE INDEX IF NOT EXISTS idx_events_created_type_user ON events(created_at, type, user_id)`);
     // 迁移：旧库 world_cache 缺 note 列
     const worldCols = this._query(`PRAGMA table_info(world_cache)`);
     if (!worldCols.some(c => c.name === 'note')) {
@@ -187,6 +196,7 @@ export class Storage {
     if (!friendCols.some(c => c.name === 'pronouns')) {
       this._run(`ALTER TABLE friends ADD COLUMN pronouns TEXT`);
     }
+    try { this.db.pragma('optimize'); } catch { /* ignore */ }
     return this;
   }
 
@@ -194,47 +204,75 @@ export class Storage {
   // 保留为 no-op 兼容旧调用方（save()/close()）。
   _save() {}
 
+  _prepare(sql) {
+    let stmt = this._stmtCache.get(sql);
+    if (stmt) {
+      this._stmtCache.delete(sql);
+      this._stmtCache.set(sql, stmt);
+      return stmt;
+    }
+    stmt = this.db.prepare(sql);
+    if (this._stmtCache.size >= 256) {
+      const oldest = this._stmtCache.keys().next().value;
+      if (oldest !== undefined) this._stmtCache.delete(oldest);
+    }
+    this._stmtCache.set(sql, stmt);
+    return stmt;
+  }
+
   // better-sqlite3 绑定键不带 $ 前缀（SQL 里 $x 对应对象键 x）
   _normParams(params = {}) {
+    if (!params) return {};
+    const keys = Object.keys(params);
+    if (keys.length === 0) return {};
     const out = {};
-    for (const [k, v] of Object.entries(params)) {
-      out[k.startsWith('$') ? k.slice(1) : k] = v;
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      out[k.charCodeAt(0) === 36 ? k.slice(1) : k] = params[k];
     }
     return out;
   }
 
   _query(sql, params = {}) {
-    if (Object.keys(params).length > 0) {
-      return this.db.prepare(sql).all(this._normParams(params));
+    const stmt = this._prepare(sql);
+    if (params && Object.keys(params).length > 0) {
+      return stmt.all(this._normParams(params));
     }
-    return this.db.prepare(sql).all();
+    return stmt.all();
   }
 
   _run(sql, params = {}) {
-    if (Object.keys(params).length > 0) {
-      this.db.prepare(sql).run(this._normParams(params));
+    const stmt = this._prepare(sql);
+    if (params && Object.keys(params).length > 0) {
+      stmt.run(this._normParams(params));
     } else {
-      this.db.prepare(sql).run();
+      stmt.run();
     }
   }
 
   // 公开薄封装（消除外部对 this.db / _query / _run 的直接耦合）
   query(sql, params = {}) {
-    if (Object.keys(params).length > 0) {
-      return this.db.prepare(sql).all(this._normParams(params));
+    const stmt = this._prepare(sql);
+    if (params && Object.keys(params).length > 0) {
+      return stmt.all(this._normParams(params));
     }
-    return this.db.prepare(sql).all();
+    return stmt.all();
   }
 
   run(sql, params = {}) {
+    const stmt = this._prepare(sql);
     if (params !== undefined && Object.keys(params).length > 0) {
-      return this.db.prepare(sql).run(this._normParams(params));
+      return stmt.run(this._normParams(params));
     }
-    return this.db.prepare(sql).run();
+    return stmt.run();
   }
 
   get(sql, params = {}) {
-    return this.db.prepare(sql).get(this._normParams(params));
+    const stmt = this._prepare(sql);
+    if (params && Object.keys(params).length > 0) {
+      return stmt.get(this._normParams(params));
+    }
+    return stmt.get();
   }
 
   exec(sql) {
@@ -575,7 +613,11 @@ export class Storage {
   }
 
   save() { this._save(); }
-  close() { this._save(); this.db.close(); }
+  close() {
+    this._stmtCache.clear();
+    this._save();
+    if (this.db) this.db.close();
+  }
 
   // ── world 域转发（核心实现在 core/domains/world-store.js）──
 
