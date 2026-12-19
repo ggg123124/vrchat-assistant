@@ -182,7 +182,7 @@ export function registerDashboardServices(loader, ctx) {
   };
 
   // Instance-level bounded caches for hot read paths and N+1 elimination.
-  const iconTimelineCache = new Map(); // userId -> { lastId, checkedWm, list: [{ t, icon }] }
+  const iconTimelineCache = new Map(); // userId -> { lastId, checkedWm, list: [{ t, icon }], coverFrom }
   const MAX_ICON_TIMELINE = 500;
   const prevLocLRU = new Map();        // `${userId}:${eventId}` -> prevLocation | null
   const MAX_PREV_LOC_LRU = 4000;
@@ -558,20 +558,28 @@ export function registerDashboardServices(loader, ctx) {
     //   实测 id 序 ≠ 时间序的老数据上，按 id 排序会让最近图标掉出窗口 ⇒ 静默失效）。
     const HIST_CAP = 40;
     const histFailed = { n: 0 };
+    // 深分页兜底时间线（审查 nixi-agent ⚠️1）：iconTimelineCache 的窗口是「该好友最新 400 条事件」，
+    // 本页若早于窗口下界（offset 越过 400 条）缓存里查不到当时的图标 ⇒ 回退旧口径：
+    // 以本页上界（pageMaxT）为界取 400 条事件建一份本页专用时间线（不写回主缓存）。
+    const deepIconHistory = new Map();
     {
+      let pageMinT = ''; // 本页需要回填的行里最早的 created_at
       const needUids = [...new Set(rows.filter((r) => {
         const rt = String(r.type || '');
         if (!(rt.startsWith('friend-') || rt.startsWith('user-'))) return false;
         let c = {};
         try { c = JSON.parse(r.content_json || '{}'); } catch { return false; }
         const hasIcon = !!(c.userIcon || c.iconUrl || (c.user && (c.user.iconUrl || c.user.userIcon)));
+        if (!hasIcon && r.created_at && (pageMinT === '' || r.created_at < pageMinT)) pageMinT = r.created_at;
         return !hasIcon;
       }).map((r) => r.user_id).filter(Boolean))];
       const allUids = needUids;
       const uids = allUids.slice(0, HIST_CAP);
+      const pageMaxT = rows.reduce((a, r) => (r.created_at > a ? r.created_at : a), '');
       for (const uid of uids) {
         try {
           const cachedEntry = iconTimelineCache.get(uid);
+          let entry = cachedEntry;
           if (!cachedEntry) {
             const histRows = ctx.storage.query(
               `SELECT id, created_at AS t, content_json AS c FROM events WHERE user_id = $u ORDER BY created_at DESC LIMIT 400`,
@@ -587,7 +595,9 @@ export function registerDashboardServices(loader, ctx) {
               if (icon) list.push({ t: h.t, icon });
             }
             list.sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
-            setBoundedMap(iconTimelineCache, uid, { lastId: maxId, checkedWm: wm, list }, MAX_ICON_TIMELINE);
+            const coverFrom = histRows.length ? histRows[histRows.length - 1].t : '';
+            entry = { lastId: maxId, checkedWm: wm, list, coverFrom };
+            setBoundedMap(iconTimelineCache, uid, entry, MAX_ICON_TIMELINE);
           } else {
             setBoundedMap(iconTimelineCache, uid, cachedEntry, MAX_ICON_TIMELINE);
             if (wm > cachedEntry.checkedWm) {
@@ -612,6 +622,24 @@ export function registerDashboardServices(loader, ctx) {
               cachedEntry.checkedWm = wm;
             }
           }
+          // coverFrom：缓存窗口覆盖到的最早时刻（空串 = 已覆盖全部历史）。
+          // 本页需要的行更早（深分页）⇒ 主缓存查不到当时的图标，按本页上界补一条本页专用时间线。
+          const cacheCoversPage = !entry.coverFrom || pageMinT === '' || pageMinT >= entry.coverFrom;
+          if (!cacheCoversPage) {
+            const deepRows = ctx.storage.query(
+              `SELECT created_at AS t, content_json AS c FROM events WHERE user_id = $u AND created_at <= $t ORDER BY created_at DESC LIMIT 400`,
+              { $u: uid, $t: pageMaxT });
+            const list = [];
+            for (const h of deepRows) {
+              if (!h.c || (!h.c.includes('userIcon') && !h.c.includes('iconUrl'))) continue;
+              let c = {};
+              try { c = JSON.parse(h.c); } catch { continue; }
+              const icon = c.userIcon || c.iconUrl || (c.user && (c.user.iconUrl || c.user.userIcon)) || '';
+              if (icon) list.push({ t: h.t, icon });
+            }
+            list.sort((a, b) => (a.t < b.t ? -1 : a.t > b.t ? 1 : 0));
+            deepIconHistory.set(uid, list);
+          }
         } catch { histFailed.n++; }
       }
       if (allUids.length > uids.length) {
@@ -622,8 +650,10 @@ export function registerDashboardServices(loader, ctx) {
       }
     }
     const histIconAt = (uid, t) => {
-      const entry = iconTimelineCache.get(uid);
-      const list = entry && entry.list;
+      // 深分页：本页建了专用时间线（以本页上界为界）时优先用它 —— 它覆盖本页所有行（含跨窗口边界的行）
+      const list = deepIconHistory.has(uid)
+        ? deepIconHistory.get(uid)
+        : (iconTimelineCache.get(uid) && iconTimelineCache.get(uid).list);
       if (!list || !list.length) return '';
       let lo = 0;
       let hi = list.length - 1;

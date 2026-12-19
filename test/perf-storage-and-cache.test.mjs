@@ -272,6 +272,42 @@ describe('Layer 2: dashboard-services indexed filtering, N+1 elimination, and wa
 
     storage.close();
   });
+
+  it('backfills row-time avatars on deep pages earlier than the 400-event icon timeline window', async () => {
+    const storage = new Storage();
+    await storage.init(tmpDb);
+
+    const loader = { services: new Map(), serviceOwners: new Map() };
+    const ctx = {
+      storage,
+      serverState: { started: new Date().toISOString(), authUser: { id: 'usr_self' } },
+    };
+    registerDashboardServices(loader, ctx);
+
+    const uid = 'usr_deep';
+    const base = Date.parse('2026-09-01T00:00:00.000Z');
+    for (let i = 0; i < 460; i++) {
+      storage.insertEvent({
+        type: 'friend-location',
+        userId: uid,
+        displayName: 'Deep',
+        contentJson: i === 0
+          ? { location: 'wrld_a:1', userIcon: 'https://api.vrchat.cloud/deep-old.png' }
+          : { location: 'wrld_a:1' },
+        worldId: 'wrld_a',
+        worldName: 'A',
+        createdAt: new Date(base + i * 60000).toISOString(),
+      });
+    }
+
+    const eventsSvc = loader.services.get('dashboard.events');
+    const page = await eventsSvc({ limit: 50, offset: 400 });
+    assert.equal(page.events.length, 50);
+    const filled = page.events.filter((e) => String(e.userIcon || '').includes('deep-old.png')).length;
+    assert.equal(filled, 50, '深分页（早于 iconTimelineCache 的 400 条窗口）应回填该行当时的头像');
+
+    storage.close();
+  });
 });
 
 describe('Layer 3: HTTP Brotli/gzip, persistent SQLite SWR cache, and singleflight', () => {
