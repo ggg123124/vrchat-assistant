@@ -143,4 +143,4 @@ QQ 群：**851865556** — 欢迎加入，交流使用问题、功能建议与�
 
 ## 📄 License
 
-MIT — 见 [LICENSE](LICENSE)。
+MIT + NO CLAUDE License (MITNC-1.0) — 除 Anthropic, PBC 及其关联方外，条款与 MIT 相同。见 [LICENSE](LICENSE)。

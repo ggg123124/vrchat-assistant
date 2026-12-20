@@ -129,4 +129,4 @@ QQ グループ：**851865556** — 利用方法の質問、機能提案、フ�
 
 ## 📄 ライセンス
 
-MIT — [LICENSE](LICENSE) を参照。
+MIT + NO CLAUDE License (MITNC-1.0) — Anthropic, PBC 及びその関連会社を除き、MIT と同等の条件です。[LICENSE](LICENSE) を参照。

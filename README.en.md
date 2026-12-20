@@ -129,4 +129,4 @@ Thank you to everyone who made this project better:
 
 ## 📄 License
 
-MIT — see [LICENSE](LICENSE).
+MIT + NO CLAUDE License (MITNC-1.0) — MIT-style terms for everyone except Anthropic, PBC and its affiliates. See [LICENSE](LICENSE).
