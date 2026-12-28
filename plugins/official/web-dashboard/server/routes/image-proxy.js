@@ -429,6 +429,25 @@ async function fetchOnce(initialUrl) {
   return { resp: null, timedOut: false, blockedRedirect: false, err: new Error(`too many redirects (>${MAX_REDIRECTS})`) };
 }
 
+function buildFallbackUrls(normUrl) {
+  const urls = [];
+  const imgFallback = normUrl.replace(/\/api\/1\/image\/(file_[a-f0-9-]+)\/\d+\/\d+/, '/api/1/file/$1/1/file');
+  if (imgFallback !== normUrl) {
+    urls.push(imgFallback);
+    return urls;
+  }
+  const fileMatch = normUrl.match(/\/api\/1\/file\/(file_[a-f0-9-]+)\/(\d+)\/file/);
+  if (fileMatch) {
+    const nextVer = Number(fileMatch[2]) + 1;
+    const nextUrl = normUrl.replace(/\/api\/1\/file\/(file_[a-f0-9-]+)\/(\d+)\/file/, `/api/1/file/$1/${nextVer}/file`);
+    const thumbUrl = normUrl.replace(/\/api\/1\/file\/(file_[a-f0-9-]+)\/(\d+)\/file/, '/api/1/image/$1/$2/256');
+    for (const candidate of [nextUrl, thumbUrl]) {
+      if (candidate !== normUrl && !urls.includes(candidate)) urls.push(candidate);
+    }
+  }
+  return urls;
+}
+
 async function runUpstreamFetch(normUrl, req, res, logIssue) {
   const slotStatus = await waitSlot(req, res);
   if (slotStatus !== 'acquired') {
@@ -440,9 +459,11 @@ async function runUpstreamFetch(normUrl, req, res, logIssue) {
       await new Promise((r) => setTimeout(r, 250));
       ({ resp, timedOut, blockedRedirect, err } = await fetchOnce(normUrl));
     } else if (!blockedRedirect && !timedOut && resp && (resp.status === 404 || resp.status === 403)) {
-      const fallback = normUrl.replace(/\/api\/1\/image\/(file_[a-f0-9-]+)\/\d+\/\d+/, '/api/1/file/$1/1/file');
-      if (fallback !== normUrl) {
+      for (const fallback of buildFallbackUrls(normUrl)) {
+        try { await resp?.body?.cancel?.(); } catch {}
         ({ resp, timedOut, blockedRedirect, err } = await fetchOnce(fallback));
+        if (blockedRedirect || timedOut || (resp && resp.ok) || (resp && resp.status === 429)) break;
+        if (resp && resp.status !== 404 && resp.status !== 403 && resp.status < 500) break;
       }
     }
 
@@ -498,6 +519,20 @@ function sendSvgFallback(res, cacheControl) {
   res.end(DEFAULT_AVATAR_SVG);
 }
 
+function sendMissingFallback(res, cacheControl, want404) {
+  if (res.destroyed || res.writableEnded) return;
+  if (want404) {
+    res.writeHead(404, {
+      'Content-Type': 'text/plain',
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end('image unavailable');
+    return;
+  }
+  sendSvgFallback(res, cacheControl);
+}
+
 export function registerImageProxyRoutes(api) {
   const logIssue = (op, err) => {
     if (api?.extLog && typeof api.extLog.failure === 'function') {
@@ -511,8 +546,10 @@ export function registerImageProxyRoutes(api) {
     method: 'GET',
     path: '/api/dashboard/image-proxy',
     handler: async (req, res) => {
+      let want404 = false;
       try {
         const urlObj = new URL(req.url, 'http://localhost');
+        want404 = urlObj.searchParams.get('fallback') === '404';
         const targetUrl = urlObj.searchParams.get('url');
         if (!targetUrl) {
           res.writeHead(400, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
@@ -557,7 +594,7 @@ export function registerImageProxyRoutes(api) {
         // 2) 检查负缓存（404/410 为 60s，瞬时错误为 5s no-store）
         const neg = getNegCache(normUrl);
         if (neg) {
-          return sendSvgFallback(res, neg.cacheControl);
+          return sendMissingFallback(res, neg.cacheControl, want404);
         }
 
         // 3) 检查磁盘缓存（持久化，30 天）
@@ -604,13 +641,13 @@ export function registerImageProxyRoutes(api) {
             return res.end('redirect not allowed');
           }
           if (outcome.status === 'overflow') {
-            return sendSvgFallback(res, 'no-store');
+            return sendMissingFallback(res, 'no-store', want404);
           }
-          return sendSvgFallback(res, outcome.cacheControl || 'no-store');
+          return sendMissingFallback(res, outcome.cacheControl || 'no-store', want404);
         }
       } catch (err) {
         logIssue('handler-error', err);
-        sendSvgFallback(res, 'no-store');
+        sendMissingFallback(res, 'no-store', want404);
       }
     },
   });
