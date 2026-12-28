@@ -493,7 +493,8 @@ export function registerDashboardServices(loader, ctx) {
       f.display_name AS friendDisplayName,
       f.avatar_image_url AS avatarUrl, f.user_icon AS userIcon, f.trust_level AS trustLevel,
       COALESCE(NULLIF(wc.name,''), e.world_name, '') AS world_name,
-      wc.image_url AS world_image_url
+      wc.image_url AS world_image_url,
+      wc.updated_at AS world_cache_updated_at
       FROM events e LEFT JOIN friends f ON f.user_id = e.user_id
       LEFT JOIN world_cache wc ON wc.world_id = e.world_id
       ${execWhere}
@@ -705,6 +706,7 @@ export function registerDashboardServices(loader, ctx) {
       }
       return ans >= 0 ? list[ans].icon : '';
     };
+    const staleWorldIds = new Set();
     const result = rows.map((row) => {
       // 无子类型的原始 friend-update/user-update 重推副本：diff 子事件已带完整详情，
       // 原始副本只会显示成无详情的"资料变化"噪音 → 不进动态流
@@ -719,6 +721,9 @@ export function registerDashboardServices(loader, ctx) {
       const world = content.world || {};
       const worldId = row.world_id || content.worldId || world.id || '';
       const worldName = row.world_name || world.name || '';
+      if (worldId && String(worldId).startsWith('wrld_') && worldName && worldCacheStale(row.world_cache_updated_at)) {
+        staleWorldIds.add(worldId);
+      }
       // VRChat 的「传送中」实际推的是 location = traveling:traveling（不是纯 traveling，2026-09-25 生产实测）：
       //  它既躲过 parseLocInfo 的特殊值特判（instType 回落成 public、instId 变成 traveling），
       //  也躲过前端 x.location === 'traveling' 的判断 ⇒ 位置行会渲染成荒谬的「公开 · traveling」。
@@ -1065,20 +1070,25 @@ export function registerDashboardServices(loader, ctx) {
     try {
       const worldSvc = loader.services.get('dashboard.world');
       if (worldSvc) {
-        const need = [...new Set(result
+        const canFetch = (id) => !worldFetchCooldown.has(id) || Date.now() - worldFetchCooldown.get(id) >= WORLD_FETCH_COOLDOWN_MS;
+        const missingNames = [...new Set(result
           .filter((e) => e.worldId && String(e.worldId).startsWith('wrld_') && !e.worldName)
           .map((e) => e.worldId))]
-          .filter((id) => !worldFetchCooldown.has(id) || Date.now() - worldFetchCooldown.get(id) >= WORLD_FETCH_COOLDOWN_MS)
-          .slice(0, 5);
+          .filter(canFetch);
+        const missingSet = new Set(missingNames);
+        const staleIds = [...staleWorldIds]
+          .filter((id) => !missingSet.has(id) && !worldUnavailable.has(id) && canFetch(id));
+        const need = [...missingNames, ...staleIds].slice(0, 5);
         if (need.length) {
           (async () => {
             try {
               for (const id of need) {
                 try {
+                  const isMissing = missingSet.has(id);
                   const w = await worldFetchOnce(worldSvc, id);   // 与 friends 预热共享同一张 in-flight 表
-                  if (w && w.unavailable) worldUnavailable.add(id);   // 404/403：本次取不到，供出口标注（取到名字时会撤销）
+                  if (w && w.unavailable && isMissing) worldUnavailable.add(id);   // 404/403：仅对缺名世界标注不可得，避免瞬时异常误伤已有世界
                   const name = w && w.name;
-                  if (name) for (const ev of result) if (ev.worldId === id) ev.worldName = name;
+                  if (name && isMissing) for (const ev of result) if (ev.worldId === id) ev.worldName = name;
                 } catch { /* 单个世界失败不影响响应（失败冷却由 dashboard.world 记录） */ }
               }
             } finally {
