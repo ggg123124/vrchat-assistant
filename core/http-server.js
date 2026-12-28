@@ -17,7 +17,12 @@ import * as registry from './registry.js';
  * 否则插件可覆盖 auth/plugins 等字段（issue #59 的认证语义保护）。
  */
 export function buildHealthStatus({ ctx: c, storage, rateLimiter, wsManager, friendState, eventPipeline, serverState }) {
-  const uptime = serverState.started ? Math.floor((Date.now() - serverState.started) / 1000) : 0;
+  const startMs = typeof serverState.started === 'number'
+    ? serverState.started
+    : Date.parse(String(serverState.started || ''));
+  const uptime = Number.isFinite(startMs)
+    ? Math.max(0, Math.floor((Date.now() - startMs) / 1000))
+    : 0;
   return {
     ok: true,
     // needsTotp 状态下账号并未真正登录（运行期 401 需 TOTP），即使 authUser 仍保留上次缓存，
@@ -200,6 +205,40 @@ async function handleRequest(req, res) {
     }
   }
 
+  // ── 浏览器 CSRF 防护（仅未配置 token 时生效；curl/MCP/无 Origin 请求不受影响）──
+  const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'DELETE', 'PATCH']);
+  if (!getConfiguredAuthToken() && STATE_CHANGING_METHODS.has(req.method)) {
+    const rawSecFetch = req.headers['sec-fetch-site'];
+    const secFetchSite = String(Array.isArray(rawSecFetch) ? rawSecFetch[0] : (rawSecFetch || '')).trim().toLowerCase();
+    const rawOrigin = req.headers.origin;
+    const origin = String(Array.isArray(rawOrigin) ? rawOrigin[0] : (rawOrigin || '')).trim();
+    const rawHost = req.headers.host;
+    const host = String(Array.isArray(rawHost) ? rawHost[0] : (rawHost || '')).trim().toLowerCase();
+    let crossOrigin = secFetchSite === 'cross-site';
+    if (!crossOrigin && origin) {
+      if (origin.toLowerCase() === 'null') {
+        crossOrigin = true;
+      } else {
+        try {
+          const originHost = new URL(origin).host.toLowerCase();
+          if (!host || originHost !== host) crossOrigin = true;
+        } catch {
+          crossOrigin = true;
+        }
+      }
+    }
+    if (crossOrigin) {
+      const errBody = JSON.stringify({ error: 'Forbidden', message: '拒绝跨站状态变更请求（CSRF 防护）' });
+      res.writeHead(403, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(errBody),
+        ...NOSNIFF,
+      });
+      res.end(errBody);
+      return;
+    }
+  }
+
   // ── 插件注册的 HTTP 路由（api.http.registerRoute）──
   // 在鉴权中间件之后分发：插件路由与 /health、/mcp 同级，按 method+path 精确匹配。
   const route = ctx.httpRoutes?.get(`${req.method} ${pathname}`);
@@ -316,7 +355,7 @@ async function handleRequest(req, res) {
       const rawId = req.headers['mcp-session-id'];
       const sessionId = Array.isArray(rawId) ? rawId[0] : rawId;
       const session = getOrCreateSession(sessionId);
-      logMCP.debug(`MCP ${rpc.method || '?'} ${body.slice(0, 60)}...`);
+      logMCP.debug(`MCP ${rpc?.method || '?'} ${body.slice(0, 60)}...`);
       await handleRpc(rpc, session, res);
     } catch (err) {
       log(`Parse error: ${err.message}`);
@@ -327,6 +366,13 @@ async function handleRequest(req, res) {
 
 // ── MCP JSON-RPC 协议分发 ──
 async function handleRpc(rpc, session, res) {
+  if (!rpc || typeof rpc !== 'object' || Array.isArray(rpc)) {
+    sendSSE(res, [{
+      jsonrpc: '2.0', id: null,
+      error: { code: -32602, message: 'Invalid params: JSON-RPC request must be an object' },
+    }], session.id);
+    return;
+  }
   const { id, method, params } = rpc;
 
   switch (method) {
@@ -361,6 +407,13 @@ async function handleRpc(rpc, session, res) {
     }
 
     case 'tools/call': {
+      if (!params || typeof params !== 'object' || Array.isArray(params) || typeof params.name !== 'string' || !params.name) {
+        sendSSE(res, [{
+          jsonrpc: '2.0', id: id ?? null,
+          error: { code: -32602, message: 'Invalid params: tools/call requires object params with non-empty string name' },
+        }], session.id);
+        return;
+      }
       const { name, arguments: args } = params;
       try {
         const result = await registry.dispatch(name, args);

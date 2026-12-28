@@ -57,7 +57,7 @@ export async function handleGetNotifications({ limit = 30, offset = 0, types, hi
 export async function handleSeeNotification({ notificationId }) {
   if (!notificationId) throw new Error('notificationId is required');
   const { api } = ctx;
-  const r = await api._request('PUT', `/auth/user/notifications/${notificationId}/see`);
+  const r = await api._request('PUT', `/auth/user/notifications/${encodeURIComponent(notificationId)}/see`);
   if (r.status !== 200) throw new Error(`API error: ${r.status}`);
   return { notificationId, seen: true, ok: true };
 }
@@ -65,7 +65,7 @@ export async function handleSeeNotification({ notificationId }) {
 export async function handleHideNotification({ notificationId }) {
   if (!notificationId) throw new Error('notificationId is required');
   const { api } = ctx;
-  const r = await api._request('PUT', `/auth/user/notifications/${notificationId}/hide`);
+  const r = await api._request('PUT', `/auth/user/notifications/${encodeURIComponent(notificationId)}/hide`);
   if (r.status !== 200) throw new Error(`API error: ${r.status}`);
   return { notificationId, hidden: true, ok: true };
 }
@@ -78,7 +78,7 @@ export async function handleAcceptFriendRequest({ notificationId, confirm }) {
   }
   const { api } = ctx;
   // 先校验该通知确为好友请求，避免误操作
-  const r = await api._request('PUT', `/auth/user/notifications/${notificationId}/accept`);
+  const r = await api._request('PUT', `/auth/user/notifications/${encodeURIComponent(notificationId)}/accept`);
   if (r.status === 404) throw new Error('该好友请求不存在或已处理');
   if (r.status !== 200) throw new Error(`API error: ${r.status}`);
   log(`[成功] accept_friend_request: ${notificationId}`);
@@ -92,7 +92,7 @@ export async function handleDeclineFriendRequest({ notificationId, confirm }) {
     return { notificationId, confirmRequired: true, message: '拒绝好友请求会清除该通知（对方不会收到明确拒绝提示），请传 confirm: true 确认执行' };
   }
   const { api } = ctx;
-  const r = await api._request('PUT', `/auth/user/notifications/${notificationId}/hide`);
+  const r = await api._request('PUT', `/auth/user/notifications/${encodeURIComponent(notificationId)}/hide`);
   if (r.status !== 200) throw new Error(`API error: ${r.status}`);
   log(`[成功] decline_friend_request: ${notificationId}`);
   return { notificationId, declined: true, ok: true };

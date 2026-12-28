@@ -468,8 +468,9 @@ export class VrchatApiClient {
       // [警告] 注：Node req.setTimeout 是「socket 空闲超时」(idle timeout)——仅在 socket 无任何
       //    活动时触发；「持续小流量但永不 end」的响应不会被它覆盖（由 rateLimiter 的
       //    任务级超时兜底，见 core/rate-limiter.js）。
-      req.setTimeout(requestTimeoutMs(), () => {
-        req.destroy(new Error(`VRChat API 请求超时 (${requestTimeoutMs()}ms): ${method} ${path}`));
+      const timeoutMs = requestTimeoutMs();
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`VRChat API 请求超时 (${timeoutMs}ms): ${method} ${path}`));
       });
 
       req.on('error', reject);
@@ -620,8 +621,9 @@ export class VrchatApiClient {
       // [警告] 注：Node req.setTimeout 是「socket 空闲超时」(idle timeout)——仅在 socket 无任何
       //    活动时触发；「持续小流量但永不 end」的响应不会被它覆盖（由 rateLimiter 的
       //    任务级超时兜底，见 core/rate-limiter.js）。
-      req.setTimeout(requestTimeoutMs(), () => {
-        req.destroy(new Error(`VRChat API 请求超时 (${requestTimeoutMs()}ms): ${method} ${path}`));
+      const timeoutMs = requestTimeoutMs();
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`VRChat API 请求超时 (${timeoutMs}ms): ${method} ${path}`));
       });
 
       req.on('error', reject);
@@ -646,11 +648,11 @@ export class VrchatApiClient {
       const url = new URL(apiBase() + path);
       const lib = pickRequestLib(url);
       const options = {
-        hostname: url.hostname, port: url.port || undefined, path: url.pathname, method,
+        hostname: url.hostname, port: url.port || undefined, path: url.pathname + url.search, method,
         headers: {
           'User-Agent': 'VRCX-0-Actions-MCP/1.0',
-          'Content-Type': 'application/json',
           'Accept': 'application/json',
+          ...(body ? { 'Content-Type': 'application/json' } : {}),
           ...(cookieStr ? { 'Cookie': cookieStr } : {}),
         },
       };
@@ -664,8 +666,9 @@ export class VrchatApiClient {
       // [警告] 注：Node req.setTimeout 是「socket 空闲超时」(idle timeout)——仅在 socket 无任何
       //    活动时触发；「持续小流量但永不 end」的响应不会被它覆盖（由 rateLimiter 的
       //    任务级超时兜底，见 core/rate-limiter.js）。
-      req.setTimeout(requestTimeoutMs(), () => {
-        req.destroy(new Error(`VRChat API 请求超时 (${requestTimeoutMs()}ms): ${method} ${path}`));
+      const timeoutMs = requestTimeoutMs();
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`VRChat API 请求超时 (${timeoutMs}ms): ${method} ${path}`));
       });
 
       req.on('error', reject);
@@ -1041,8 +1044,9 @@ export class VrchatApiClient {
       // [警告] 注：Node req.setTimeout 是「socket 空闲超时」(idle timeout)——仅在 socket 无任何
       //    活动时触发；「持续小流量但永不 end」的响应不会被它覆盖（由 rateLimiter 的
       //    任务级超时兜底，见 core/rate-limiter.js）。
-      req.setTimeout(requestTimeoutMs(), () => {
-        req.destroy(new Error(`VRChat API 请求超时 (${requestTimeoutMs()}ms): ${method} ${path}`));
+      const timeoutMs = requestTimeoutMs();
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`VRChat API 请求超时 (${timeoutMs}ms): ${method} ${path}`));
       });
 
       req.on('error', reject);
@@ -1122,8 +1126,9 @@ export class VrchatApiClient {
       // [警告] 注：Node req.setTimeout 是「socket 空闲超时」(idle timeout)——仅在 socket 无任何
       //    活动时触发；「持续小流量但永不 end」的响应不会被它覆盖（由 rateLimiter 的
       //    任务级超时兜底，见 core/rate-limiter.js）。
-      req.setTimeout(requestTimeoutMs(), () => {
-        req.destroy(new Error(`VRChat API 下载超时 (${requestTimeoutMs()}ms): ${url}`));
+      const timeoutMs = requestTimeoutMs();
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`VRChat API 下载超时 (${timeoutMs}ms): ${url}`));
       });
 
       req.on('error', reject);

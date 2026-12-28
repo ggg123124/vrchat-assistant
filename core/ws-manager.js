@@ -41,6 +41,17 @@ function silentReconnectMs() {
   return (raw !== undefined && String(raw).trim() !== '' && Number.isFinite(n) && n > 0) ? n : SILENT_RECONNECT_DEFAULT_MS;
 }
 const MAX_RECONNECT_ATTEMPTS = 0;   // 0 = 无限重试
+const AUTH_COOLDOWN_MS = 120_000;
+const RATE_LIMIT_COOLDOWN_MS = 300_000;
+const TRANSIENT_RETRY_COOLDOWN_MS = 15_000;
+
+export function isGenuineAuthFailure(err) {
+  if (!err) return false;
+  if (err.isRateLimited || err.needsOtp || err.needsTotp) return true;
+  if (err.status === 401 || err.status === 403) return true;
+  const msg = String(err.message || err);
+  return /\b(?:HTTP\s*)?(?:401|403)\b|invalid\s+credentials|unauthorized|forbidden|No auth cookie from login|\b2FA\b|\bTOTP\b|\bOTP\b/i.test(msg);
+}
 
 export class WsManager {
   constructor({ apiClient, onEvent, onStatusChange, otpFetcher }) {
@@ -375,9 +386,24 @@ export class WsManager {
 
   // ── 重连 ──
 
+  /** 认证成功后主动清除 WS 认证冷却（避免并行重试已成功却继续干等冷却） */
+  clearAuthCooldown() {
+    if (this.authCooldownUntil > Date.now()) {
+      log.info('[认证] 认证已恢复，清除 WS 认证冷却');
+    }
+    this.authCooldownUntil = 0;
+  }
+
   _setAuthCooldown(err) {
     const isRateLimited = !!(err && err.isRateLimited);
-    const cooldownMs = isRateLimited ? 300_000 : 120_000;
+    if (!isGenuineAuthFailure(err)) {
+      this.authCooldownUntil = Date.now() + TRANSIENT_RETRY_COOLDOWN_MS;
+      const secs = Math.round(TRANSIENT_RETRY_COOLDOWN_MS / 1000);
+      log.info(`[认证] 暂时性错误/超时，短退避 ${secs} 秒后重试`);
+      recordOpsLog('ws', 'warn', '认证请求暂时性错误/超时，短退避 ' + secs + ' 秒后重试');
+      return;
+    }
+    const cooldownMs = isRateLimited ? RATE_LIMIT_COOLDOWN_MS : AUTH_COOLDOWN_MS;
     this.authCooldownUntil = Date.now() + cooldownMs;
     const secs = Math.round(cooldownMs / 1000);
     log.info(`[认证] 认证失败，冷却 ${secs} 秒后重试${isRateLimited ? ' (限流)' : ''}`);

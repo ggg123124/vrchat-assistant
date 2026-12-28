@@ -245,6 +245,7 @@ export class WorldStore {
       { $worldId: worldId }
     );
     const row = rows[0];
+    if (!row) return { worldId, worldName: '', authorName: '', authorId: '', createdAt: '' };
     return {
       worldId: row.world_id, worldName: row.world_name || '',
       authorName: row.author_name || '', authorId: row.author_id || '',
