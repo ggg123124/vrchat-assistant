@@ -5,7 +5,7 @@ import { store, openUser, openInstance, openWorld, toggleWatch } from '../store.
 import { post } from '../api.js';
 import { toast } from '../toast.js';
 import { confirm } from '../confirm.js';
-import { trustColor, platformLabel, platformIcon, locLabelFull } from '../utils.js';
+import { trustColor, platformLabel, platformIcon, locLabelFull, parseTs } from '../utils.js';
 import { useFriendGroups } from '../composables/useFriendGroups.js';
 import UiPageHeader from '../components/ui/UiPageHeader.vue';
 import UiSegmented from '../components/ui/UiSegmented.vue';
@@ -38,27 +38,29 @@ const tabOptions = computed(() => [
   { label: '关注', value: 'watch' },
 ]);
 
+function matchesQuery(f, q) {
+  if (!q) return true;
+  const hay = [nameFor(f), f.displayName, f.memo, f.worldName, f.statusDescription, f.userId]
+    .map((x) => String(x || '').toLowerCase());
+  return hay.some((h) => h.includes(q));
+}
+
 const grouped = computed(() => {
-  let list = store.friends || [];
   const q = (store.friendsSearch || '').trim().toLowerCase();
-  if (q) {
-    list = list.filter((f) => {
-      const hay = [nameFor(f), f.displayName, f.memo, f.worldName, f.statusDescription, f.userId]
-        .map((x) => String(x || '').toLowerCase());
-      return hay.some((h) => h.includes(q));
-    });
-  }
+  const matchedSame = sameInstance.value.filter((f) => matchesQuery(f, q));
+  const matchedSameWorld = sameWorld.value.filter((f) => matchesQuery(f, q));
+  let list = (store.friends || []).filter((f) => matchesQuery(f, q));
   if (store.friendsTab === 'fav') list = list.filter((f) => store.favFriendIds && store.favFriendIds.has(f.userId));
   if (store.friendsTab === 'watch') list = list.filter((f) => store.watchlistIds.has(f.userId));
-  if (store.friendsTab === 'same') return { same: sameInstance.value, sworld: [], groups: [], offline: [] };
-  if (store.friendsTab === 'sworld') return { same: [], sworld: sameWorld.value, groups: [], offline: [] };
+  if (store.friendsTab === 'same') return { same: matchedSame, sworld: [], groups: [], offline: [] };
+  if (store.friendsTab === 'sworld') return { same: [], sworld: matchedSameWorld, groups: [], offline: [] };
 
   const si = new Set(sameInstance.value.map((f) => f.userId));
   const sw = new Set(sameWorld.value.map((f) => f.userId));
   const onlineList = list.filter((f) => f.isOnline && !si.has(f.userId) && !sw.has(f.userId));
   return {
-    same: store.friendsTab === 'all' ? sameInstance.value : [],
-    sworld: store.friendsTab === 'all' ? sameWorld.value : [],
+    same: store.friendsTab === 'all' ? matchedSame : [],
+    sworld: store.friendsTab === 'all' ? matchedSameWorld : [],
     groups: groupByWorld(onlineList),
     offline: list.filter((f) => !f.isOnline),
   };
@@ -78,7 +80,7 @@ const sections = computed(() => {
   if (g.sworld && g.sworld.length) {
     out.push({
       key: 'sworld', kind: 'sworld', title: '同世界好友', icon: 'pi-compass', tone: 'info',
-      list: g.sworld, roomLoc: myLoc, roomText: locLabelFull(myLoc), cover: '', worldId: '', showRoom: true,
+      list: g.sworld, roomLoc: '', roomText: '', cover: '', worldId: '', showRoom: true,
     });
   }
   g.groups.forEach((x, i) => {
@@ -114,7 +116,7 @@ function onlineSince(f) {
   if (!f.isOnline) return '';
   const t = f.lastOnline || f.lastSeen;
   if (!t) return '';
-  const ms = Date.now() - new Date(t).getTime();
+  const ms = Date.now() - parseTs(t).getTime();
   if (!Number.isFinite(ms) || ms < 0) return '';
   const m = Math.floor(ms / 60000);
   if (m < 1) return '刚上线';
@@ -127,7 +129,7 @@ function offlineSince(f) {
   if (f.isOnline) return '';
   const t = f.lastOffline || f.lastSeen;
   if (!t) return '';
-  const ms = Date.now() - new Date(t).getTime();
+  const ms = Date.now() - parseTs(t).getTime();
   if (!Number.isFinite(ms) || ms < 0) return '';
   const h = Math.floor(ms / 3600000);
   if (h < 1) return Math.max(1, Math.floor(ms / 60000)) + ' 分钟前';
@@ -467,6 +469,12 @@ async function onToggleWatch(f) {
 .fc-icon-btn.is-on { color: var(--accent); }
 .fc-icon-btn:disabled { opacity: 0.5; cursor: progress; }
 .fc-icon-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+@media (max-width: 899px) {
+  .room-head .room-chip,
+  .fc-room { max-width: 100%; height: auto; min-height: 20px; padding: 2px 8px; white-space: normal; word-break: break-word; line-height: 1.3; }
+  .fc-icon-btn { width: 32px; height: 32px; font-size: 13px; }
+}
 
 @media (max-width: 560px) {
   .fr-grid { grid-template-columns: 1fr; }

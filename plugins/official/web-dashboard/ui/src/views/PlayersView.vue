@@ -1,8 +1,8 @@
 <script setup>
 // PlayersView: realtime snapshot of the current VRChat instance (server only exposes friends in the room).
-import { ref, onMounted, onUnmounted, computed } from 'vue';
+import { ref, onMounted, onActivated, onDeactivated, onUnmounted, computed } from 'vue';
 import { get } from '../api.js';
-import { locLabelFull, platformLabel, platformIcon, statusLabels, reltime, dateTime } from '../utils.js';
+import { locLabelFull, platformLabel, platformIcon, statusLabels, reltime, dateTime, parseTs } from '../utils.js';
 import { store, openUser, openWorld, openInstance, copyText } from '../store.js';
 import { toast } from '../toast.js';
 import UiPageHeader from '../components/ui/UiPageHeader.vue';
@@ -28,7 +28,9 @@ async function load() {
   loading.value = true;
   loadErr.value = '';
   try {
-    data.value = await get('/api/dashboard/player-list');
+    const r = await get('/api/dashboard/player-list');
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
+    data.value = r;
   } catch (e) {
     // Keep previous snapshot; only record the reason.
     loadErr.value = String((e && e.message) || e);
@@ -91,7 +93,7 @@ const occupancyText = computed(() => {
 
 function fmtDuration(from) {
   if (!from) return '';
-  const ms = Date.now() - new Date(from).getTime();
+  const ms = Date.now() - parseTs(from).getTime();
   if (!Number.isFinite(ms) || ms < 0) return '';
   const m = Math.floor(ms / 60000);
   if (m < 1) return '不足 1 分钟';
@@ -126,13 +128,35 @@ function copyPlayerLink(p) {
   copyText('https://vrchat.com/home/user/' + uid, '玩家链接已复制');
 }
 
-// 30 second auto refresh (cleared on unmount).
+// 30 second auto refresh (paused while deactivated in KeepAlive, cleared on unmount).
 let timer = null;
+let deactivated = false;
+function startTimer() {
+  if (timer) return;
+  timer = setInterval(load, 30000);
+}
+function stopTimer() {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+}
 onMounted(() => {
   load();
-  timer = setInterval(load, 30000);
+  startTimer();
 });
-onUnmounted(() => { if (timer) clearInterval(timer); });
+onActivated(() => {
+  startTimer();
+  if (deactivated) {
+    deactivated = false;
+    load();
+  }
+});
+onDeactivated(() => {
+  deactivated = true;
+  stopTimer();
+});
+onUnmounted(stopTimer);
 </script>
 
 <template>
@@ -301,12 +325,12 @@ onUnmounted(() => { if (timer) clearInterval(timer); });
 .pl-wname { font-size: 16px; overflow-wrap: anywhere; }
 .pl-wsub { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-dim); }
 
-.pl-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
-.pl-card { display: flex; align-items: center; gap: 10px; padding: 10px 12px; }
+.pl-grid { grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 10px; }
+.pl-card { display: flex; align-items: center; gap: 10px; padding: 10px 12px; min-width: 0; }
 .pl-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.pl-info { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; }
-.pl-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
-.pl-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.pl-info { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; overflow: hidden; }
+.pl-name-row { display: flex; align-items: center; gap: 4px 6px; min-width: 0; flex-wrap: wrap; }
+.pl-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }
 .pl-sub, .pl-join { font-size: 11px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 .pl-platform {
   display: inline-flex;

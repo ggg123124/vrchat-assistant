@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch } from 'vue';
-import { store, closeWorld, openUser, copyText, openPreview, openInstance, openGroup, openWorld } from '../store.js';
+import { store, closeWorld, openUser, copyText, openPreview, openInstance, openGroup, openWorld, rememberFocusForModal, restoreFocusAfterModal } from '../store.js';
 import { get, post, imgUrl } from '../api.js';
 import { date, dateTime, time, instanceLabel } from '../utils.js';
 import { createSeqGuard } from '../utils/seq-guard.js';
@@ -92,6 +92,10 @@ async function load() {
     land(wq, (d) => {
       world.value = d;
       noteText.value = d.note || '';
+      if (typeof d.isFavorite === 'boolean') faved.value = d.isFavorite;
+      else if (typeof d.isFavorited === 'boolean') faved.value = d.isFavorited;
+      else if (typeof d.favorite === 'boolean') faved.value = d.favorite;
+      else if (typeof d.faved === 'boolean') faved.value = d.faved;
     }),
     land(`/api/dashboard/world-history?worldId=${wqId}`, (d) => { history.value = d; }),
     land(`/api/dashboard/world-instances?worldId=${wqId}`, (d) => { liveInst.value = d; }),
@@ -107,7 +111,11 @@ async function load() {
 const worldGuard = createSeqGuard();
 const printsGuard = createSeqGuard();
 const authorGuard = createSeqGuard();
-watch(() => store.worldModal, (v) => { if (v) load(); });
+watch(() => store.worldModal, (v) => {
+  wpPreviewOpen.value = false;
+  wpPreview.value = null;
+  if (v) load();
+});
 
 // World facts grouped by what the reader wants to know: overview, release timeline, popularity.
 const factGroups = computed(() => {
@@ -189,7 +197,7 @@ async function createInstance() {
   instResult.value = null;
   try {
     const r = await post('/api/dashboard/instance/create', { worldId: world.value.worldId, type: instType.value, region: instRegion.value });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '创建失败');
     instResult.value = r;
     toast('房间已创建', 'success');
   } catch (e) {
@@ -254,7 +262,7 @@ async function saveNote() {
   noteSaving.value = true;
   try {
     const nr = await post('/api/dashboard/world-note', { worldId: world.value.worldId, note: noteText.value });
-    if (nr && nr.ok === false) throw new Error(nr.error || '服务端未确认');
+    if (!nr || nr.error || nr.ok === false) throw new Error((nr && nr.error) || '服务端未确认');
     if (world.value) world.value.note = noteText.value;
     toast('备注已保存', 'success');
   } catch (e) {
@@ -270,7 +278,7 @@ async function toggleFav() {
       // Removing a favorite is irreversible in the cloud, so it needs a second confirmation.
       if (!await confirm({ message: '确认取消收藏该世界？不可恢复。', header: '取消收藏', acceptLabel: '取消收藏' })) { favBusy.value = false; return; }
       const rr = await post('/api/dashboard/favorite-remove', { type: 'world', id: world.value.worldId });
-      if (rr && rr.ok === false) throw new Error(rr.error || '服务端未确认');
+      if (!rr || rr.error || rr.ok === false) throw new Error((rr && rr.error) || '服务端未确认');
       faved.value = false;
       toast('已取消收藏', 'success');
     } else {
@@ -290,7 +298,7 @@ async function rateWorld(rating) {
   rateBusy.value = rating;
   try {
     const r = await post('/api/dashboard/world/rate', { worldId: world.value.worldId, rating });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast(rating === 1 ? '已标记喜欢' : rating === -1 ? '已标记不喜欢' : '已清除评分', 'success');
   } catch (e) {
     toast('评分失败：' + (e.message || e), 'error');
@@ -301,7 +309,7 @@ async function markVisited() {
   rateBusy.value = -2;
   try {
     const r = await post('/api/dashboard/world/visited', { worldId: world.value.worldId });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast('已标记为逛过', 'success');
   } catch (e) {
     toast('标记失败：' + (e.message || e), 'error');
@@ -315,7 +323,15 @@ const photosErr = ref('');
 const printsLoaded = ref(false);
 const wpPreview = ref(null);
 const wpPreviewOpen = ref(false);
-function previewPrint(p) { wpPreview.value = p; wpPreviewOpen.value = true; }
+function previewPrint(p) {
+  rememberFocusForModal();
+  wpPreview.value = p;
+  wpPreviewOpen.value = true;
+}
+function onWpPreviewHide() {
+  wpPreview.value = null;
+  restoreFocusAfterModal();
+}
 async function loadWorldPrints() {
   if (printsLoaded.value || photosLoading.value || !world.value || !world.value.worldId) return;
   // Capture the worldId before awaiting; otherwise switching worlds mid-request would mark the
@@ -327,7 +343,8 @@ async function loadWorldPrints() {
   try {
     const r = await get('/api/dashboard/prints?limit=100');
     if (!printsGuard.isCurrent(rec)) return;
-    const all = (r && r.prints) || [];
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '相册加载失败');
+    const all = r.prints || [];
     worldPrints.value = cleanList(all).filter((p) => p.worldId === wid);
     printsLoaded.value = true;
   } catch (e) {
@@ -354,7 +371,8 @@ async function loadAuthorWorlds() {
   try {
     const r = await get('/api/dashboard/worlds-by-author?authorId=' + encodeURIComponent(aid) + '&limit=10');
     if (!authorGuard.isCurrent(rec)) return;
-    authorWorlds.value = cleanList((r && r.worlds) || []);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '加载失败');
+    authorWorlds.value = cleanList(r.worlds || []);
     authorLoaded.value = true;
   } catch (e) {
     if (!authorGuard.isCurrent(rec)) return;
@@ -479,8 +497,8 @@ const worldJson = computed(() => (world.value ? JSON.stringify(world.value, null
         <div v-if="onlineHere.length" class="wd-online-here">
           <h4 class="wd-sec-title">该世界的好友</h4>
           <div class="mini-list">
-            <div v-for="f in onlineHere" :key="f.userId" class="mini-row" v-clickable="() => openUser({ userId: f.userId, displayName: f.displayName, avatarUrl: f.avatarUrl || '' })">
-              <UiAvatar :src="f.avatarUrl || ''" :name="f.displayName" size="xs" />
+            <div v-for="f in onlineHere" :key="f.userId" class="mini-row" v-clickable="() => openUser({ userId: f.userId, displayName: f.displayName, avatarUrl: f.userIcon || f.avatarUrl || '' })">
+              <UiAvatar :src="f.userIcon || f.avatarUrl || ''" :name="f.displayName" size="xs" />
               <span class="mini-name">{{ f.displayName }}</span>
               <span class="mini-loc text-dim">{{ f.instanceName || '' }}</span>
             </div>
@@ -532,7 +550,7 @@ const worldJson = computed(() => (world.value ? JSON.stringify(world.value, null
             </button>
           </div>
         </div>
-        <Dialog v-model:visible="wpPreviewOpen" :header="'照片 · ' + (wpPreview ? date(wpPreview.createdAt) + ' ' + time(wpPreview.createdAt) : '')" :modal="true" :style="{ width: 'min(640px, 92vw)' }" dismissable-mask @hide="wpPreview = null">
+        <Dialog v-model:visible="wpPreviewOpen" :header="'照片 · ' + (wpPreview ? date(wpPreview.createdAt) + ' ' + time(wpPreview.createdAt) : '')" :modal="true" :style="{ width: 'min(640px, 92vw)' }" dismissable-mask @hide="onWpPreviewHide">
           <img v-if="wpPreview && wpPreview.downloadUrl" :src="imgUrl(wpPreview.downloadUrl)" class="wp-preview-img" :alt="'世界相册照片 ' + date(wpPreview.createdAt)" @error="(e) => { e.target.style.display = 'none'; }" />
         </Dialog>
       </section>

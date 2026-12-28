@@ -137,14 +137,17 @@ async function setMyStatus(target, text) {
   statusError.value = '';
   try {
     const msg = await applyStatus(target, nextDesc);
-    const failed = !msg || msg === '更新失败' || msg === '更新状态失败' || msg.startsWith('更新失败');
-    if (failed) throw new Error(msg || '更新失败');
-    toast(msg, 'success');
+    const failed = typeof msg === 'object' && msg !== null
+      ? !msg.ok
+      : (!msg || /^(更新失败|状态更新失败|更新状态失败|安全模式|失败|HTTP\s)/.test(String(msg)));
+    if (failed) throw new Error((typeof msg === 'object' && msg ? msg.message : msg) || '更新失败');
+    toast(typeof msg === 'object' && msg ? msg.message : msg, 'success');
     if (statusPop.value) statusPop.value.hide();
-  } catch {
+  } catch (e) {
     store.me.status = prevStatus;
     store.me.statusDescription = prevDesc;
-    statusError.value = '状态更新失败，已恢复原状态';
+    const reason = e && e.message ? String(e.message) : '';
+    statusError.value = reason && reason !== '更新失败' ? reason + '，已恢复原状态' : '状态更新失败，已恢复原状态';
     toast(statusError.value, 'error');
   } finally {
     applyingStatus.value = false;
@@ -306,7 +309,8 @@ const trustTitle = (f) => nameFor(f) + (f.trustLevel ? '（信任等级：' + f.
 </template>
 
 <style scoped>
-.rb-inner { display: flex; flex-direction: column; gap: 8px; height: 100%; overflow-y: auto; padding: 0 10px 14px; }
+.rb-inner { display: flex; flex-direction: column; gap: 8px; height: 100%; min-height: 0; overflow-y: auto; padding: 0 10px 14px; }
+.rb-inner > * { flex-shrink: 0; }
 .rb-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 2px 0; }
 .rb-title { margin: 0; font-size: 13px; font-weight: 700; color: var(--text); }
 
@@ -389,7 +393,7 @@ const trustTitle = (f) => nameFor(f) + (f.trustLevel ? '（信任等级：' + f.
 
 .rb-empty { margin: 0; padding: 6px 4px; color: var(--text-dim); font-size: 11px; }
 
-.wg { border: 1px solid var(--border-soft); border-radius: var(--r-sm); overflow: hidden; transition: border-color 0.14s ease; }
+.wg { flex: 0 0 auto; border: 1px solid var(--border-soft); border-radius: var(--r-sm); overflow: hidden; transition: border-color 0.14s ease; }
 .wg:hover { border-color: var(--border); }
 .wg.accent { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); }
 .wg-head {

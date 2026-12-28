@@ -38,7 +38,7 @@ async function load() {
     loadErr.value = '';
     const r = await get(`/api/dashboard/recommend-worlds?theme=${theme.value}`, 40000);
     if (mySeq !== seq) return;
-    if (r && r.error) throw new Error(r.error);
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     data.value = r;
   } catch (e) {
     // AI Agent note: keep the previously loaded data; only surface a persistent error state.
@@ -92,7 +92,7 @@ async function rate(w, rating) {
   acting.value = w.worldId + ':' + rating;
   try {
     const r = await post('/api/dashboard/world/rate', { worldId: w.worldId, rating });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     ratedMap.value = { ...ratedMap.value, [w.worldId]: rating };
     toast(rating === 1 ? '已标记为感兴趣（影响后续推荐）' : rating === -1 ? '已标记为不感兴趣' : '已清除评分', 'success');
   } catch (e) {
@@ -106,7 +106,7 @@ async function markVisited(w) {
   acting.value = w.worldId + ':v';
   try {
     const r = await post('/api/dashboard/world/visited', { worldId: w.worldId });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     visitedMap.value = { ...visitedMap.value, [w.worldId]: true };
     toast('已标记为去过（后续推荐将减少此类）', 'success');
   } catch (e) {
@@ -187,10 +187,10 @@ onMounted(load);
       <div v-else class="ui-grid-cards rc-list">
         <article
           v-for="w in filtered"
-          :key="w.worldId || w.name"
-          v-clickable="() => w.canOpen && openWorld(w.worldId)"
-          class="ui-card ui-card-interactive rc-card"
-          :class="{ 'rc-disabled': !w.canOpen }"
+          :key="(w.worldId || w.name) + ':' + (w.canOpen ? 1 : 0)"
+          v-clickable="w.canOpen ? () => openWorld(w.worldId) : null"
+          class="ui-card rc-card"
+          :class="w.canOpen ? 'ui-card-interactive' : 'rc-disabled'"
         >
           <img
             v-if="w.imageUrl"

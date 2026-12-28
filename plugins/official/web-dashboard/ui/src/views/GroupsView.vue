@@ -28,7 +28,7 @@ async function loadAnn(g) {
   annLoading.value.add(gid);
   try {
     const r = await get('/api/dashboard/group-announcements?groupId=' + encodeURIComponent(gid) + '&limit=1');
-    if (r && r.error) throw new Error(r.error);
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     annMap.value = { ...annMap.value, [gid]: (r && r.announcements && r.announcements[0]) || null };
   } catch (e) {
     // 失败时不写 annMap[gid]：保留「未加载」状态，预览按钮可再次点击重试
@@ -62,7 +62,7 @@ async function load() {
   try {
     // get() 默认 25s 超时，而 /my-groups 冷加载实测 51.1s（54 个群组，逐个走限流队列）⇒ 放宽到 90s
     const r = await get('/api/dashboard/my-groups', 90000);
-    if (r && r.error) throw new Error(r.error);
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     if (mySeq === loadSeq) data.value = r;
   } catch (e) {
     // 保持旧值 + 记错误态（模板里有可重试的错误块）
@@ -81,6 +81,7 @@ async function loadInvites() {
   invitesLoading.value = true;
   try {
     const r = await get('/api/dashboard/group-invites');
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     invites.value = cleanList((r && r.invites) || []);
   } catch (err) {
     // 失败不写正常态（[] =「没有邀请」）⇒ 保持旧值 + 如实报错

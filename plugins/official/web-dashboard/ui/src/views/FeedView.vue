@@ -1,11 +1,11 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted, onDeactivated } from 'vue';
+import { ref, computed, watch, onMounted, onActivated, onUnmounted, onDeactivated } from 'vue';
 import {
   store, setView, openUser, openWorld, openInstance, openPreview, loadMoreFeed, copyText, openGroup,
   resetFeed, load, loadTracked, cancelFeedLoad,
 } from '../store.js';
 import {
-  time, date, dateTime, locLabel, specialLocationLabel, prevLocationLabel, parseLoc, isPrivateInstance,
+  time, date, dateTime, parseTs, locLabel, specialLocationLabel, prevLocationLabel, parseLoc, isPrivateInstance,
   statusLabels, trustColor, instanceLabel,
 } from '../utils.js';
 import { post } from '../api.js';
@@ -255,7 +255,7 @@ async function trackUser(x) {
   trackingId.value = x.userId;
   try {
     const r = await post('/api/dashboard/tracked', { userId: x.userId, displayName: x.displayName || x.senderUsername || '' });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     store.trackedIds = new Set([...store.trackedIds, x.userId]);
     toast('已添加追踪「' + (x.displayName || x.userId) + '」，正在拉取资料…', 'success');
   } catch (e) {
@@ -272,13 +272,15 @@ function filterByUser(x) {
   expanded.value = null;
 }
 function filterByWorld(x) {
-  store.feedOnlyWorld = x.worldId || x.previousWorldId || '';
+  if (x.worldId && !destPrivate(x)) store.feedOnlyWorld = x.worldId;
+  else if (x.previousWorldId && !prevPrivate(x)) store.feedOnlyWorld = x.previousWorldId;
 }
 function worldNameOf() {
   const wid = store.feedOnlyWorld;
   if (!wid) return '';
-  const hit = rows.value.find((x) => x.worldId === wid || x.previousWorldId === wid);
-  return (hit && (hit.worldName || hit.previousWorldName)) || '';
+  const hit = rows.value.find((x) => (x.worldId === wid && !destPrivate(x)) || (x.previousWorldId === wid && !prevPrivate(x)));
+  if (!hit) return '';
+  return (hit.worldId === wid && !destPrivate(hit)) ? (hit.worldName || '') : (hit.previousWorldName || '');
 }
 function clearWorldFilter() { store.feedOnlyWorld = ''; }
 function clearUserFilter() { store.feedOnlyUser = ''; }
@@ -313,7 +315,7 @@ function playerAvatarOf(x) {
 function playerOpen(x) {
   if (isNoti(x)) {
     if (typeOf(x) === 'group' && x.notiGroupId) return openGroup(x.notiGroupId);
-    if (x.senderUserId) return openUser({ userId: x.senderUserId, displayName: x.senderName || x.displayName || x.senderUserId, avatarUrl: x.avatarUrl || '' });
+    if (x.senderUserId) return openUser({ userId: x.senderUserId, displayName: x.senderUsername || x.displayName || x.senderUserId, avatarUrl: x.avatarUrl || '' });
   }
   return openUser({ userId: x.userId, displayName: x.displayName || x.userId, avatarUrl: x.avatarUrl || '' });
 }
@@ -324,10 +326,10 @@ const rows = computed(() => {
     list = list.filter((x) => store.feedFilter.some((t) => t === typeOf(x)));
   }
   if (store.feedDateFrom || store.feedDateTo) {
-    const fromT = store.feedDateFrom ? new Date(store.feedDateFrom).getTime() : 0;
-    const toT = store.feedDateTo ? new Date(store.feedDateTo).getTime() : Infinity;
+    const fromT = store.feedDateFrom ? parseTs(store.feedDateFrom).getTime() : 0;
+    const toT = store.feedDateTo ? parseTs(store.feedDateTo).getTime() : Infinity;
     list = list.filter((x) => {
-      const t = new Date(x.createdAt).getTime();
+      const t = parseTs(x.createdAt).getTime();
       return t >= fromT && t <= toT;
     });
   }
@@ -341,8 +343,10 @@ const rows = computed(() => {
   if (q) {
     list = list.filter((x) =>
       (x.displayName || '').toLowerCase().includes(q)
+      || (store.nicknameMap[x.userId] || '').toLowerCase().includes(q)
+      || (x.senderUserId && (store.nicknameMap[x.senderUserId] || '').toLowerCase().includes(q))
       || (x.senderUsername || '').toLowerCase().includes(q)
-      || (x.worldName || '').toLowerCase().includes(q)
+      || (!destPrivate(x) && (x.worldName || '').toLowerCase().includes(q))
       || (x.summary || '').toLowerCase().includes(q)
       || (x.statusDescription || '').toLowerCase().includes(q)
       || (x.avatarName || '').toLowerCase().includes(q)
@@ -353,7 +357,12 @@ const rows = computed(() => {
   return list;
 });
 
-const filteredCountLabel = computed(() => `${rows.value.length} / ${store.feedEvents.length} / ${store.feedTotal}`);
+const filteredCountLabel = computed(() => {
+  const loaded = store.feedEvents.length;
+  const total = store.feedTotal;
+  if (rows.value.length === loaded) return `${loaded} / ${total}`;
+  return `${rows.value.length} / ${loaded} / ${total}`;
+});
 
 const feedRows = computed(() => {
   const out = [];
@@ -374,7 +383,9 @@ function buildFactItems(x) {
     { label: '来源', value: sourceLabel(x.source) },
     { label: '事件 ID', value: String(x.eventId || rowId(x)), mono: true, copyable: true },
   ];
-  if (x.worldId) {
+  if (destPrivate(x)) {
+    items.push({ label: '世界', value: '私人房间' });
+  } else if (x.worldId) {
     items.push({
       label: '世界',
       value: x.worldId,
@@ -449,7 +460,7 @@ function onFactClick(item) {
 }
 
 function copyEventTargetId(x) {
-  const id = x.worldId || x.avatarId || x.userId || String(x.eventId || '');
+  const id = (!destPrivate(x) && x.worldId) || x.avatarId || x.userId || String(x.eventId || '');
   copyText(id, '已复制 ID');
 }
 
@@ -523,7 +534,7 @@ watch(
   () => {
     clearTimeout(filterTimer);
     filterTimer = setTimeout(() => {
-      if (store.feedLoading) return;
+      filterTimer = null;
       setView(store.view);
       resetFeed().then(() => fillFeed());
     }, 300);
@@ -532,16 +543,17 @@ watch(
 
 let observer = null;
 let onScroll = null;
-onMounted(() => {
+let deactivated = false;
+function attachListeners() {
   const el = document.getElementById('feed-sentinel');
   const rootEl = document.querySelector('.main-viewport');
-  if (el && rootEl && 'IntersectionObserver' in window) {
+  if (!observer && el && rootEl && 'IntersectionObserver' in window) {
     observer = new IntersectionObserver((entries) => {
       if (entries[0].isIntersecting) fillFeed();
     }, { root: rootEl, rootMargin: '200px' });
     observer.observe(el);
   }
-  if (rootEl) {
+  if (!onScroll && rootEl) {
     let scrollRaf = 0;
     let lastFill = 0;
     onScroll = () => {
@@ -558,18 +570,47 @@ onMounted(() => {
     };
     rootEl.addEventListener('scroll', onScroll, { passive: true });
   }
+}
+function detachListeners() {
+  if (observer) {
+    observer.disconnect();
+    observer = null;
+  }
+  const rootEl = document.querySelector('.main-viewport');
+  if (rootEl && onScroll) rootEl.removeEventListener('scroll', onScroll);
+  onScroll = null;
+}
+onMounted(() => {
+  attachListeners();
+});
+
+onActivated(() => {
+  attachListeners();
+  if (deactivated) {
+    deactivated = false;
+    if (!store.feedEvents.length && !store.feedLoading) {
+      if (hasFilter()) resetFeed().then(() => fillFeed());
+      else load(true);
+    } else {
+      fillFeed();
+    }
+  }
 });
 
 onDeactivated(() => {
+  deactivated = true;
+  if (filterTimer) {
+    clearTimeout(filterTimer);
+    filterTimer = null;
+  }
+  detachListeners();
   cancelFeedLoad();
   mobileFilterOpen.value = false;
 });
 
 onUnmounted(() => {
   if (filterTimer) clearTimeout(filterTimer);
-  if (observer) observer.disconnect();
-  const rootEl = document.querySelector('.main-viewport');
-  if (rootEl && onScroll) rootEl.removeEventListener('scroll', onScroll);
+  detachListeners();
   cancelFeedLoad();
 });
 </script>
@@ -840,7 +881,7 @@ onUnmounted(() => {
               <span v-if="x.location === 'offline' || x.location === 'offline:offline'" class="fv-pill-dim">网页端在线</span>
               <span v-else-if="x.location === 'traveling'" class="fv-pill-dim">传送中</span>
               <div v-else class="fv-loc-flow">
-                <template v-if="prevLabelOf(x) && (curIsWorld(x) ? prevLabelOf(x) !== x.worldName : true)">
+                <template v-if="prevLabelOf(x) && (curIsWorld(x) && !destPrivate(x) ? prevLabelOf(x) !== x.worldName : true)">
                   <div class="fv-world-pill is-origin" :class="{ 'has-no-thumb': prevPrivate(x) || !x.previousWorldImageUrl }">
                     <img v-if="!prevPrivate(x) && x.previousWorldImageUrl" class="fv-world-pill__thumb" :src="x.previousWorldImageUrl" alt="来源世界缩略图" loading="lazy" @error="hideImg" />
                     <div class="fv-world-pill__meta">
@@ -853,10 +894,11 @@ onUnmounted(() => {
                   <i class="pi pi-arrow-right fv-arr" aria-hidden="true"></i>
                 </template>
 
-                <div class="fv-world-pill" :class="{ 'has-no-thumb': !x.worldImageUrl }">
-                  <img v-if="x.worldImageUrl" class="fv-world-pill__thumb" :src="x.worldImageUrl" alt="世界缩略图" loading="lazy" @error="hideImg" />
+                <div class="fv-world-pill" :class="{ 'has-no-thumb': destPrivate(x) || !x.worldImageUrl }">
+                  <img v-if="!destPrivate(x) && x.worldImageUrl" class="fv-world-pill__thumb" :src="x.worldImageUrl" alt="世界缩略图" loading="lazy" @error="hideImg" />
                   <div class="fv-world-pill__meta">
-                    <span v-if="x.worldName" class="world-link fv-world-pill__name" :title="x.worldName" v-clickable.stop="() => openWorld(x.worldId)">{{ x.worldName }}</span>
+                    <span v-if="destPrivate(x)" class="fv-dim">私人房间</span>
+                    <span v-else-if="x.worldName" class="world-link fv-world-pill__name" :title="x.worldName" v-clickable.stop="() => openWorld(x.worldId)">{{ x.worldName }}</span>
                     <span v-else-if="x.worldId && x.worldNameUnavailable" class="fv-dim t-mono" :title="'VRChat 返回 404/403：' + x.worldId">404世界 {{ x.worldId }}</span>
                     <span v-else-if="x.location" class="fv-dim">{{ specialLocationLabel(x.location) || locLabel(x.location) || x.location }}</span>
                     <span v-if="destInstLabel(x)" class="fv-inst t-mono" :title="destInstLabel(x)" v-clickable.stop="() => openInstance(x.location)">{{ destInstLabel(x) }}</span>
@@ -908,12 +950,12 @@ onUnmounted(() => {
 
             <!-- Online -->
             <template v-else-if="typeOf(x) === 'online'">
-              <div class="fv-world-pill" :class="{ 'has-no-thumb': !x.worldImageUrl }">
-                <img v-if="x.worldImageUrl" class="fv-world-pill__thumb" :src="x.worldImageUrl" alt="世界缩略图" loading="lazy" @error="hideImg" />
+              <div class="fv-world-pill" :class="{ 'has-no-thumb': destPrivate(x) || !x.worldImageUrl }">
+                <img v-if="!destPrivate(x) && x.worldImageUrl" class="fv-world-pill__thumb" :src="x.worldImageUrl" alt="世界缩略图" loading="lazy" @error="hideImg" />
                 <div class="fv-world-pill__meta">
                   <span class="fv-dim">进入</span>
-                  <span v-if="x.worldName" class="world-link fv-world-pill__name" v-clickable.stop="() => openWorld(x.worldId)">{{ x.worldName }}</span>
-                  <span v-else-if="destPrivate(x)" class="fv-dim">私人房间</span>
+                  <span v-if="destPrivate(x)" class="fv-dim">私人房间</span>
+                  <span v-else-if="x.worldName" class="world-link fv-world-pill__name" v-clickable.stop="() => openWorld(x.worldId)">{{ x.worldName }}</span>
                   <span v-else class="fv-dim">VRChat</span>
                 </div>
               </div>
@@ -1026,7 +1068,7 @@ onUnmounted(() => {
             <div class="fv-detail-actions">
               <UiButton v-if="x.userId" size="xs" icon="pi-filter" @click="filterByUser(x)">只看此人</UiButton>
               <UiButton v-if="store.feedOnlyUser === x.userId" size="xs" icon="pi-times" @click="clearUserFilter">清除此人</UiButton>
-              <UiButton v-if="x.worldId || x.previousWorldId" size="xs" icon="pi-globe" @click="filterByWorld(x)">只看此世界</UiButton>
+              <UiButton v-if="(x.worldId && !destPrivate(x)) || (x.previousWorldId && !prevPrivate(x))" size="xs" icon="pi-globe" @click="filterByWorld(x)">只看此世界</UiButton>
               <UiButton v-if="canTrack(x)" size="xs" icon="pi-user-plus" :loading="trackingId === x.userId" @click="trackUser(x)">追踪此人</UiButton>
               <UiButton size="xs" icon="pi-copy" @click="copyEventTargetId(x)">复制 ID</UiButton>
               <UiButton size="xs" variant="ghost" icon="pi-code" @click="copyText(JSON.stringify(x, null, 2), '已复制事件 JSON')">复制 JSON</UiButton>

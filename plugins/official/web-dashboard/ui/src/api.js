@@ -11,14 +11,19 @@ try {
 
 export const hasToken = () => !!getToken();
 export function getToken() { return sessionStorage.getItem(TOKEN_KEY) || ''; }
-export function setToken(t) { sessionStorage.setItem(TOKEN_KEY, t); }
+export function setToken(t) {
+  sessionStorage.setItem(TOKEN_KEY, t);
+  clearRequestCaches();
+}
 export function clearToken() {
   try { sessionStorage.removeItem(TOKEN_KEY); } catch {}
+  clearRequestCaches();
   try { window.dispatchEvent(new CustomEvent('vrc-auth-401')); } catch {}
 }
 // 401 → 清 token 并通知 App 显示登录页（会话过期/服务重启后 token 失效）
 function handle401() {
   try { sessionStorage.removeItem(TOKEN_KEY); } catch {}
+  clearRequestCaches();
   try { window.dispatchEvent(new CustomEvent('vrc-auth-401')); } catch {}
 }
 
@@ -90,6 +95,12 @@ function humanizeFetchError(e) {
 }
 
 const inflightGets = new Map();
+const cacheMap = new Map();   // path -> { at, data }
+
+function clearRequestCaches() {
+  inflightGets.clear();
+  cacheMap.clear();
+}
 
 export async function get(p, timeout = 25000) {
   if (inflightGets.has(p)) return inflightGets.get(p);
@@ -138,7 +149,6 @@ export async function post(p, body = {}, timeout = 25000) {
 // 写操作（post）后调用 invalidateCache(path) 强制下次刷新。
 const CACHE_TTL = 60_000;
 const MAX_CACHE_ENTRIES = 128;
-const cacheMap = new Map();   // path -> { at, data }
 
 export async function getCached(p, timeout = 25000) {
   const hit = cacheMap.get(p);

@@ -2,6 +2,7 @@
 import { reactive } from 'vue';
 import { cleanList } from './utils/listShapes.js';
 import { get, post, openSse, getToken } from './api.js';   // 2026-09-22：补 getToken 导入 —— 启动守卫里用了它却没导入 ⇒ ReferenceError 被 catch 吞掉 ⇒ authed 恒 false ⇒ 一个请求都不发（表现与后端挂了完全一样）✗
+import { parseTs } from './utils.js';
 import { serverUpdateTypes } from './constants/event-types.js';
 // 2026-11-17 第 116 轮：copyText 需要给用户反馈（原来三处失败全静默）
 import { toast } from './toast.js';
@@ -129,9 +130,10 @@ if (typeof window !== 'undefined' && (/[?&]debug=1(&|$)/.test(window.location.se
 const viewMap = {
   feed: '动态', friends: '好友', tracked: '非好友追踪', favorites: '收藏', logs: '日志', players: '玩家',
   notifications: '通知', avatars: '模型', worlds: '足迹', xworlds: 'X推荐', recommend: '推荐', groups: '群组',
+  announcements: '公告',
   events: '活动',
   charts: '图表', report: '周报',
-  moderation: '屏蔽', tools: '工具', search: '搜索', open: '直接打开',
+  moderation: '屏蔽', tools: '工具', settings: '设置', search: '搜索', open: '直接打开',
 };
 
 // AI Agent: 同步切换视图并更新 URL hash 与页面标题（KeepAlive 无 out-in 过渡锁死问题，无需节流）。
@@ -297,7 +299,9 @@ export function copyText(t, okMsg) {
 export async function applyStatus(status, desc = '') {
   try {
     const d = await post('/api/dashboard/status', { status, statusDescription: desc || '' });
-    return d.ok ? '状态已更新' + (desc ? '：' + desc : '') : (d.error || '更新失败');
+    if (d && d.ok === true) return '状态已更新' + (desc ? '：' + desc : '');
+    const reason = (d && (d.error || d.message)) || '更新失败';
+    return /^(更新失败|状态更新失败|更新状态失败|安全模式|HTTP\s)/.test(reason) ? reason : '更新失败：' + reason;
   } catch {
     return '更新状态失败';
   }
@@ -406,13 +410,28 @@ export async function toggleWatch(userId, displayName = '') {
   }
 }
 
-function syncRightGroups() {
+export function syncRightGroups() {
   // 2026-09-22 用户报障「有时候请求正常但右边整块黑的」：这类症状通常是**渲染期抛错**导致整块子树不挂载 ✗。
   // 这里把唯一会直接 .filter 的数据源做防空（本地缓存 hydrate / 接口返回异常形状时不再整块崩掉 ✓）。
   const list = Array.isArray(store.friends) ? store.friends : [];
   store.onlineFriends = list.filter((f) => f.isOnline);
   store.offlineFriends = list.filter((f) => !f.isOnline);
   store.favFriends = list.filter((f) => store.favFriendIds && store.favFriendIds.has(f.userId));
+}
+
+function hasActiveFeedFilters() {
+  return !!(
+    (Array.isArray(store.feedFilter) && store.feedFilter.length)
+    || store.feedDateFrom
+    || store.feedDateTo
+    || store.feedOnlyFav
+    || store.feedOnlyWatch
+    || store.feedOnlyMe
+    || store.feedOnlyTracked
+    || store.feedOnlyUser
+    || store.feedOnlyWorld
+    || (store.feedSearch && store.feedSearch.trim())
+  );
 }
 
 // 关键路径（本地 DB，秒回）+ 慢路径（VRChat API，后台填）
@@ -446,7 +465,15 @@ function cacheFresh(o) { return !!o && (Date.now() - (o.at || 0)) < CACHE_TTL_MS
 hydrateFromCache();
 // token 失效时清空缓存（避免把上个会话的数据显示给未登录/换号的用户）✓
 let __saw401At = 0;
-try { window.addEventListener('vrc-auth-401', () => { __saw401At = Date.now(); clearDashCache(); }); } catch { /* SSR/测试环境无 window */ }
+let __pollBlocked = false;
+try {
+  window.addEventListener('vrc-auth-401', () => {
+    __saw401At = Date.now();
+    __pollBlocked = true;
+    store.authVerified = false;
+    clearDashCache();
+  });
+} catch { /* SSR/测试环境无 window */ }
 
 // 首屏 hydrate：用上次的数据先把界面填满（好友/动态/概览），随后 load() 会静默刷新 ✓
 export function hydrateFromCache() {
@@ -536,24 +563,30 @@ export async function load(quiet = false) {
     store.friends = Array.isArray(rawFriends)
       ? rawFriends.filter((x) => x && typeof x === 'object' && !Array.isArray(x))
       : store.friends;
-    // 评审（阻断）其二：关键请求失败时不得用空值覆盖旧数据（否则「暂无动态」且无提示）
-    if (feedOk && (!Array.isArray(store.feedEvents) || store.feedEvents.length <= 50)) {
+    const feedFiltered = hasActiveFeedFilters();
+    // 评审（阻断）其二：关键请求失败或存在动态筛选条件时，不得用无筛选首页覆盖当前列表
+    if (feedOk && !feedFiltered && (!Array.isArray(store.feedEvents) || store.feedEvents.length <= 50)) {
       store.feedEvents = parsed.events;
       store.feedTotal = parsed.total || store.feedTotal;
     }
-    if (feedOk) store.feedHasMore = parsed.events.length >= 50;
+    if (feedOk && !feedFiltered) store.feedHasMore = parsed.events.length >= 50;
     syncRightGroups();
-    if (okAny && __saw401At <= __roundStart) writeCache({
-      friends: store.friends,
-      feedEvents: store.feedEvents.slice(0, 50),
-      feedTotal: store.feedTotal,
-      overview: store.overview,
-      me: store.me,
-      nicknameMap: store.nicknameMap,
-      // ⚠️1（审查）：Set 不能直接 JSON 化 ⇒ 存数组、hydrate 时重建 Set（首屏「仅星标」与昵称列不再短暂为空）
-      favFriendIds: Array.from(store.favFriendIds || []),
-      eventsRange: store.eventsRange,
-    });
+    if (okAny && __saw401At <= __roundStart) {
+      const cachePatch = {
+        friends: store.friends,
+        overview: store.overview,
+        me: store.me,
+        nicknameMap: store.nicknameMap,
+        // ⚠️1（审查）：Set 不能直接 JSON 化 ⇒ 存数组、hydrate 时重建 Set（首屏「仅星标」与昵称列不再短暂为空）
+        favFriendIds: Array.from(store.favFriendIds || []),
+        eventsRange: store.eventsRange,
+      };
+      if (!feedFiltered) {
+        cachePatch.feedEvents = store.feedEvents.slice(0, 50);
+        cachePatch.feedTotal = store.feedTotal;
+      }
+      writeCache(cachePatch);
+    }
 
     // 2026-11-17 第 109 轮：拆成两组。
     // 实测 `/api/dashboard/me` 冷缓存 11.1s（loadMe → VRChat /auth/user 限流队列），
@@ -763,10 +796,10 @@ function mergeFeedEvents(latest) {
   if (!bare.length) return;
   store.feedEvents = store.feedEvents.filter((x) => {
     if (x.eventId) return true;
-    const t = new Date(x.createdAt).getTime();
+    const t = parseTs(x.createdAt).getTime();
     return !store.feedEvents.some((y) =>
       y.eventId && y.userId === x.userId && y.type === x.type &&
-      Number.isFinite(t) && Math.abs(new Date(y.createdAt).getTime() - t) < 2000);
+      Number.isFinite(t) && Math.abs(parseTs(y.createdAt).getTime() - t) < 2000);
   });
 }
 
@@ -852,13 +885,13 @@ function refreshMeFresh() {
 }
 
 function startSse() {
-  const es = openSse(
+  openSse(
     (ev) => {
       // DTO 无 eventId：userId+type+时间窗（±2s）去重——裸 DTO 与富化版 createdAt 可能有精度差异，严格相等会漏判
-      const evT = new Date(ev.createdAt).getTime();
+      const evT = parseTs(ev.createdAt).getTime();
       const dup = store.feedEvents.some((x) =>
         x.userId === ev.userId && x.type === ev.type &&
-        Number.isFinite(evT) && Math.abs(new Date(x.createdAt).getTime() - evT) < 2000);
+        Number.isFinite(evT) && Math.abs(parseTs(x.createdAt).getTime() - evT) < 2000);
       if (!dup) {
         store.feedEvents = [ev, ...store.feedEvents];
         refreshFeed(); // 拉富化数据补齐头像/详情
@@ -900,10 +933,9 @@ function startSse() {
     (st) => {
       store.sseStatus = st;
       // SSE 重连成功后重算未读徽标（断开期间可能漏计数/多计数）；补一次全量校准，防丢帧
-      if (st === 'open') { loadNotifCount(); load(true); }
+      if (st === 'connected') { loadNotifCount(); load(true); }
     }
   );
-  if (es && es.addEventListener) es.addEventListener('error', () => { store.sseStatus = 'reconnecting'; });
 }
 
 // SSE 事件驱动的"好友原地增量更新"——服务端已富化（昵称/头像/状态/位置/平台/信任等级），
@@ -921,10 +953,33 @@ function updateFriendFromEvent(ev) {
     bio: ev.bio, pronouns: ev.pronouns,
   };
   for (const k of Object.keys(map)) if (map[k] != null && map[k] !== '') nf[k] = map[k];
-  // friend-location → 更新位置字段
+  // friend-location → 更新位置字段（私密/空/离线/传送中清掉旧世界名与缩略图，防止公开世界信息泄漏到私密房）
   if (ev.type === 'friend-location') {
-    if (ev.worldId) nf.worldId = ev.worldId;
-    if (ev.worldName) nf.worldName = ev.worldName;
+    const loc = typeof ev.location === 'string' ? ev.location : '';
+    const wid = typeof ev.worldId === 'string' ? ev.worldId : '';
+    const isCleared = wid === 'private'
+      || wid === 'offline'
+      || wid === 'offline:offline'
+      || wid === 'traveling'
+      || loc === 'private'
+      || loc.startsWith('offline')
+      || loc.startsWith('traveling')
+      || (!wid && ev.location === '');
+    if (wid) nf.worldId = wid;
+    else if (isCleared) nf.worldId = loc || '';
+    if (isCleared) {
+      nf.worldName = '';
+      nf.worldImageUrl = '';
+      nf.location = loc;
+    } else {
+      const worldChanged = !!(wid && old.worldId && wid !== old.worldId);
+      if (ev.worldName) nf.worldName = ev.worldName;
+      else if (worldChanged) nf.worldName = '';
+      if (ev.worldImageUrl) nf.worldImageUrl = ev.worldImageUrl;
+      else if (worldChanged) nf.worldImageUrl = '';
+      if (loc) nf.location = loc;
+      else if (worldChanged) nf.location = '';
+    }
   }
   if (ev.type === 'friend-online') nf.isOnline = true;
   if (ev.type === 'friend-offline') nf.isOnline = false;
@@ -938,7 +993,7 @@ function trackViewport() {
   // 但触屏设备渲染桌面布局会导致底部导航栏缺失（用户实测：手机上 tabbar 消失）。
   const update = () => {
     const coarse = window.matchMedia('(pointer: coarse)').matches;
-    store.isMobile = window.innerWidth < 900 || (coarse && window.innerWidth < 1100);
+    store.isMobile = window.innerWidth <= 860 || (coarse && window.innerWidth < 1100);
   };
   update();
   window.addEventListener('resize', update);
@@ -972,7 +1027,7 @@ function initKeyboard() {
       if (v && store.view !== v) setView(v);
       return;
     }
-    // 动态页 "/" 聚焦搜索（输入框中不响应；按两次 Esc 依次关弹窗→取消聚焦）
+    // 动态页 "/" 聚焦搜索（输入框中不响应；Esc 由 PrimeVue 弹窗自身按层级关闭）
     if (e.key === '/' && !isTyping(e.target) && !(e.ctrlKey || e.metaKey || e.altKey)) {
       const input = document.querySelector('.search-input, .ft-search input');
       if (input) {
@@ -980,16 +1035,6 @@ function initKeyboard() {
         input.focus();
         input.select();
       }
-      return;
-    }
-    if (e.key === 'Escape') {
-      // 关闭后归还焦点（2026-11-02）：否则键盘用户只能从 <body> 重新 Tab 回来
-      if (store.quickSearchOpen) { closeQuickSearch(); return; }
-      if (store.userModal) { store.userModal = null; restoreFocusAfterModal(); return; }
-      if (store.worldModal) { store.worldModal = null; restoreFocusAfterModal(); return; }
-      if (store.avatarModal) { store.avatarModal = null; restoreFocusAfterModal(); return; }
-      if (store.groupModal) { store.groupModal = null; restoreFocusAfterModal(); return; }
-      if (store.instanceModal) { store.instanceModal = null; restoreFocusAfterModal(); return; }
     }
   });
 }
@@ -1020,6 +1065,7 @@ export function startDashboard() {
   // —— 数据面：未登录不请求、不连 SSE、不轮询；探针判定后由 App 再调一次即可启动 ——
   if (!__dataStarted && authed) {
     __dataStarted = true;
+    __pollBlocked = false;
     // 2026-11-17 第 108 轮：首屏请求分层。
     // 实测冷缓存下同时发 5 个数据请求（+ load 内的 bootstrap），其中：
     //   load             核心数据，必须最先
@@ -1041,7 +1087,12 @@ export function startDashboard() {
       else setTimeout(run, 800);
     });
     step('startSse', () => startSse());   // 与数据加载同处守卫（原 SSE 没进守卫 ⇒ 一连上就触发 load() ⇒ 登录页 overview 401）
-    step('poll', () => setInterval(() => load(true), 120000));   // 全量校准：120s 一次（未登录不轮询）
+    step('poll', () => setInterval(() => {
+      if (__pollBlocked) return;
+      const stillAuthed = (() => { try { return (!!getToken() && store.authVerified === true) || store.authRequired === false; } catch { return false; } })();
+      if (!stillAuthed) return;
+      load(true);
+    }, 120000));   // 全量校准：120s 一次（未登录或 401 后不轮询）
     step('dayClock', () => scheduleDayClock());   // 跨午夜重算日期分组标签（复审 💡2）
   }
 }

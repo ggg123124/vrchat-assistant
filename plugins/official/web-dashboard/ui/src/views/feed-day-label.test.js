@@ -13,6 +13,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { daySepLabel } from '../utils/feed-day-label.js';
+import { parseTs } from '../utils.js';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,7 +57,7 @@ describe('daySepLabel', () => {
   it('同一行与其自身时刻比较恒为「今天」（与运行时区无关）', () => {
     const cases = ['2026-11-02T12:00:00', '2026-11-02T00:00:00', '2026-11-01T23:59:59'];
     for (const iso of cases) {
-      const t = new Date(iso).getTime();
+      const t = parseTs(iso).getTime();
       expect(daySepLabel(iso, t)).toBe('今天');
     }
   });

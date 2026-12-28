@@ -20,6 +20,7 @@ const gameStats = ref({});
 const heatmap = ref(null);
 const loading = ref(false);
 const loadErr = ref('');
+const partialErr = ref('');
 
 const RANGE_OPTIONS = [
   { value: 7, label: '7 天' },
@@ -33,25 +34,33 @@ async function load() {
   loading.value = true;
   try {
     loadErr.value = '';
+    partialErr.value = '';
     const settled = await Promise.allSettled([
       get(`/api/dashboard/stats?days=${days.value}`),
       get(`/api/dashboard/game-sessions?days=${days.value}`),
       get(`/api/dashboard/activity-heatmap?days=${Math.min(days.value, 30)}`),
     ]);
     if (mySeq !== seq) return;
-    if (settled[0].status === 'fulfilled') stats.value = settled[0].value || {};
-    if (settled[1].status === 'fulfilled') gameStats.value = settled[1].value || {};
-    if (settled[2].status === 'fulfilled') heatmap.value = settled[2].value || null;
-    // AI Agent note: allSettled never rejects, so all-failed must be detected explicitly.
-    // Otherwise every chart would fall back to its "no data yet" message and hide the failure.
-    const okCount = settled.filter((x) => x.status === 'fulfilled').length;
+    const isOk = (res) => res.status === 'fulfilled' && !(res.value && (res.value.error || res.value.ok === false));
+    const errOf = (res) => {
+      if (res.status === 'rejected') return (res.reason && (res.reason.message || String(res.reason))) || '原因未知';
+      if (res.value && res.value.error) return String(res.value.error);
+      if (res.value && res.value.ok === false) return '服务端未确认';
+      return '';
+    };
+    if (isOk(settled[0])) stats.value = settled[0].value || {};
+    if (isOk(settled[1])) gameStats.value = settled[1].value || {};
+    if (isOk(settled[2])) heatmap.value = settled[2].value || null;
+    // AI Agent note: allSettled never rejects, and HTTP 200 { error } must also count as failed.
+    const okCount = settled.filter(isOk).length;
     if (okCount === 0) {
-      const first = settled.find((x) => x.status === 'rejected');
-      const why = (first && first.reason && (first.reason.message || String(first.reason))) || '原因未知';
+      const why = settled.map(errOf).find(Boolean) || '原因未知';
       loadErr.value = why;
       toast('图表数据加载失败：' + why, 'error');
     } else if (okCount < settled.length) {
-      toast('部分图表数据加载失败（' + (settled.length - okCount) + '/' + settled.length + '）', 'warn');
+      const detail = settled.map(errOf).filter(Boolean).join('；');
+      partialErr.value = detail;
+      toast('部分图表数据加载失败（' + (settled.length - okCount) + '/' + settled.length + '）：' + detail, 'warn');
     }
   } finally {
     if (mySeq === seq) loading.value = false;
@@ -141,6 +150,15 @@ onMounted(load);
         state="error"
         title="图表数据加载失败"
         :description="loadErr + '。下面各段的「暂无数据」可能是失败的假象，不代表真的没有记录。'"
+        @retry="load"
+      />
+      <UiStatePanel
+        v-else-if="partialErr"
+        role="alert"
+        compact
+        state="error"
+        title="部分图表数据加载失败"
+        :description="partialErr"
         @retry="load"
       />
 
@@ -250,7 +268,7 @@ onMounted(load);
             >
               <span class="top-bar" :style="{ width: pct(f.count, maxTopCount) }" aria-hidden="true"></span>
               <span class="top-rank t-num" :class="{ 'is-top': i < 3 }">{{ i + 1 }}</span>
-              <UiAvatar size="xs" :src="f.thumbnail || f.avatarUrl || f.userIcon || ''" :name="f.displayName || f.userId" />
+              <UiAvatar size="xs" :src="f.userIcon || f.thumbnail || f.avatarUrl || ''" :name="f.displayName || f.userId" />
               <span class="top-name" :title="f.displayName || f.userId">{{ f.displayName || f.userId }}</span>
               <span class="top-count t-num">{{ f.count }} 条</span>
             </button>
@@ -284,6 +302,7 @@ onMounted(load);
 .hm-axis { letter-spacing: 0.02em; }
 .ch-body { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .ch-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.ch-kpis :deep(.ui-stat__value) { font-size: clamp(14px, 1.25vw, 19px); white-space: nowrap; word-break: keep-all; }
 .ch-cols { display: grid; grid-template-columns: 1fr; gap: 14px; }
 .chart-sec { display: flex; flex-direction: column; gap: 10px; }
 .sec-title { margin: 0; font-size: 13px; font-weight: 700; }
@@ -466,6 +485,9 @@ onMounted(load);
 }
 
 @media (max-width: 899px) {
+  .ch-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .ch-kpis :deep(.ui-stat) { padding: 10px 12px; }
+  .ch-kpis :deep(.ui-stat__value) { font-size: clamp(14px, 3.9vw, 18px); white-space: nowrap; word-break: keep-all; }
   .hm-grid { gap: 2px; }
   .top-row { padding: 9px 10px; min-height: 36px; }
 }

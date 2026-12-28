@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
-import { openWorld, openAvatar, openUser, openPreview, setView } from '../store.js';
+import { store, openWorld, openAvatar, openUser, openPreview, setView } from '../store.js';
 import { get, post } from '../api.js';
 import { toast } from '../toast.js';
 import { confirm } from '../confirm.js';
@@ -69,6 +69,9 @@ async function load() {
     await Promise.all(tasks.map(async ([name, url, pick, assign]) => {
       try {
         const v = await get(url);
+        if (v && (v.error || v.ok === false)) {
+          throw new Error(String(v.error || '加载失败'));
+        }
         if (v && v.message && /失败|error|timeout|超时/i.test(String(v.message))) {
           throw new Error(String(v.message));
         }
@@ -205,10 +208,17 @@ async function removeFav(type, id, displayName) {
   removing.value = new Set(removing.value).add(key);
   try {
     const r = await post('/api/dashboard/favorite-remove', { type, id });
-    if (r && r.ok === false) throw new Error(r.error || '服务端未确认');
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     if (type === 'world') worlds.value = (worlds.value || []).filter((w) => w.worldId !== id);
     else if (type === 'avatar') avatars.value = (avatars.value || []).filter((a) => a.avatarId !== id);
-    else friends.value = (friends.value || []).filter((f) => f.userId !== id);
+    else {
+      friends.value = (friends.value || []).filter((f) => f.userId !== id);
+      if (store.favFriendIds && store.favFriendIds.has(id)) {
+        const nextFavs = new Set(store.favFriendIds);
+        nextFavs.delete(id);
+        store.favFriendIds = nextFavs;
+      }
+    }
     toast('已取消收藏' + (displayName ? '「' + displayName + '」' : ''), 'success');
   } catch (e) {
     toast('取消收藏失败：' + (e.message || e), 'error');

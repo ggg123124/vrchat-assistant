@@ -56,6 +56,7 @@ async function loadFws() {
   const mySeq = ++fwsSeq;
   try {
     const r = await get(`/api/dashboard/friend-world-stats?days=${fwsDays.value}&limit=12`);
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     if (mySeq === fwsSeq) {
       fws.value = cleanList((r && r.stats) || []);
       fwsErr.value = '';
@@ -76,6 +77,7 @@ async function load() {
   loading.value = true;
   try {
     const r = await get('/api/dashboard/recent-worlds?limit=60');
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     if (mySeq === loadSeq) {
       worlds.value = cleanList((r && r.worlds) || []);
       loadErr.value = '';

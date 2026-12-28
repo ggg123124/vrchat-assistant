@@ -1,9 +1,9 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, onMounted, onActivated, onDeactivated, onUnmounted } from 'vue';
 import { get } from '../api.js';
 import { openGroup } from '../store.js';
 import { toast } from '../toast.js';
-import { time, date, parseTs } from '../utils.js';
+import { time, date, parseTs, safeHttpUrl } from '../utils.js';
 import UiPageHeader from '../components/ui/UiPageHeader.vue';
 import UiButton from '../components/ui/UiButton.vue';
 import UiSegmented from '../components/ui/UiSegmented.vue';
@@ -239,18 +239,35 @@ function toggle(key) {
   expanded.value = expanded.value === key ? '' : key;
 }
 function openPage(url) {
-  if (url) window.open(url, '_blank', 'noopener');
+  const safe = safeHttpUrl(url);
+  if (!safe) return;
+  window.open(safe, '_blank', 'noopener,noreferrer');
 }
 function hideImg(e) {
   if (e && e.target) e.target.style.display = 'none';
 }
 
+function startNowTimer() {
+  if (nowTimer) return;
+  nowTimer = setInterval(() => { now.value = Date.now(); }, 30000);
+}
+function stopNowTimer() {
+  if (nowTimer) {
+    clearInterval(nowTimer);
+    nowTimer = null;
+  }
+}
 onMounted(() => {
   loadCal(true);
   load();
-  nowTimer = setInterval(() => { now.value = Date.now(); }, 30000);
+  startNowTimer();
 });
-onUnmounted(() => clearInterval(nowTimer));
+onActivated(() => {
+  now.value = Date.now();
+  startNowTimer();
+});
+onDeactivated(stopNowTimer);
+onUnmounted(stopNowTimer);
 </script>
 
 <template>
@@ -349,7 +366,7 @@ onUnmounted(() => clearInterval(nowTimer));
               <p v-if="!it.desc && !it.join" class="ev-desc ev-dim">暂无活动简介。</p>
               <div class="ev-actions">
                 <UiButton v-if="it.groupId" size="xs" icon="pi-users" @click="openGroup(it.groupId)">{{ it.kind === 'official' ? '所属群组' : '打开群组' }}</UiButton>
-                <UiButton v-if="it.pageUrl" size="xs" variant="ghost" icon="pi-external-link" @click="openPage(it.pageUrl)">{{ it.pageLabel }}</UiButton>
+                <UiButton v-if="safeHttpUrl(it.pageUrl)" size="xs" variant="ghost" icon="pi-external-link" @click="openPage(it.pageUrl)">{{ it.pageLabel }}</UiButton>
               </div>
             </div>
           </article>

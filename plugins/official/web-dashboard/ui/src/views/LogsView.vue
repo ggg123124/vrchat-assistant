@@ -1,5 +1,5 @@
 <script setup>
-import { ref, watch, onMounted, onUnmounted, computed } from 'vue';
+import { ref, watch, onMounted, onActivated, onDeactivated, onUnmounted, computed } from 'vue';
 import { get } from '../api.js';
 import { LOG_KINDS, LOG_KIND_LABEL } from '../constants/log-kinds.js';
 import { usePersistedRef } from '../composables/usePersistedRef.js';
@@ -110,6 +110,7 @@ async function load() {
       const q = kindSel.value === 'all' ? '' : '&kind=' + kindSel.value;
       const r = await get('/api/dashboard/ops-log?limit=200' + q);
       if (mySeq !== loadSeq) return;   // stale response: drop
+      if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
       items.value = cleanList((r && r.items) || []);
       fileExists.value = true;
     } else {
@@ -120,6 +121,7 @@ async function load() {
       if (qSel.value.trim()) p.set('q', qSel.value.trim());
       const r = await get('/api/dashboard/logger?' + p.toString());
       if (mySeq !== loadSeq) return;   // stale response: drop
+      if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
       items.value = cleanList((r && r.items) || []);
       if (r && r.info) {
         fileExists.value = Boolean(r.info.exists);
@@ -179,22 +181,43 @@ const lvNote = computed(() => (src.value === 'file'
   ? 'monitor.log 完整文件日志 · 级别 / 标签 / 关键词筛选'
   : '保留最近 500 条生命周期打点记录'));
 
-function applyTimer() {
+let isActive = true;
+function stopTimer() {
   clearInterval(timer);
   timer = null;
-  if (autoOn.value) timer = setInterval(load, 30000);
+}
+function applyTimer() {
+  stopTimer();
+  if (isActive && autoOn.value) timer = setInterval(load, 30000);
 }
 function toggleAuto() {
   autoSel.value = autoOn.value ? '0' : '1';
 }
 watch(autoOn, applyTimer);
 
+let deactivated = false;
 onMounted(() => {
+  isActive = true;
   load();
   applyTimer();
 });
+onActivated(() => {
+  isActive = true;
+  applyTimer();
+  if (deactivated) {
+    deactivated = false;
+    load();
+  }
+});
+onDeactivated(() => {
+  isActive = false;
+  deactivated = true;
+  stopTimer();
+  clearTimeout(qTimer);
+});
 onUnmounted(() => {
-  clearInterval(timer);
+  isActive = false;
+  stopTimer();
   clearTimeout(qTimer);
 });
 </script>

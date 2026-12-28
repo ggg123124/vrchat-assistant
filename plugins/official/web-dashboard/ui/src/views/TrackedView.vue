@@ -327,12 +327,31 @@ const filteredChanges = computed(() => {
   return cs.filter((c) => c.type === changeFilter.value);
 });
 
+function formatOtherChange(c) {
+  if (!c || typeof c !== 'object') return '资料已更新';
+  if (c.summary) return String(c.summary);
+  if (c.type === 'displayName') {
+    return `${c.previousDisplayName || '（空）'} → ${c.displayName || '（空）'}`;
+  }
+  if (c.type === 'pronouns') {
+    return `${c.previousPronouns || '（空）'} → ${c.pronouns || '（空）'}`;
+  }
+  if (c.type === 'trust_level' || c.type === 'trustLevel') {
+    return `${trustName(c.previousTrustLevel) || c.previousTrustLevel || '（空）'} → ${trustName(c.trustLevel) || c.trustLevel || '（空）'}`;
+  }
+  if (c.type === 'user_icon' || c.type === 'userIcon') {
+    return '头像图标已变更';
+  }
+  return CHANGE_LABEL[c.type] ? `${CHANGE_LABEL[c.type]}已记录` : '检测到资料变更';
+}
+
 // ---- API Calls ----
 async function load() {
   if (loading.value) return;
   loading.value = true;
   try {
     const r = await get('/api/dashboard/tracked?limit=500');
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     const list = cleanList((r && r.tracked) || []);
     items.value = list;
     store.trackedIds = new Set(list.map((x) => x.userId).filter(Boolean));
@@ -378,7 +397,7 @@ async function loadChanges(userId, force = false) {
   changesErrMap.value = nextErr;
   try {
     const r = await get(`/api/dashboard/tracked-changes?userId=${encodeURIComponent(userId)}&limit=50`);
-    if (r && r.error) throw new Error(r.error);
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     const nextMap = new Map(changesMap.value);
     nextMap.set(userId, cleanList(r && r.changes));
     changesMap.value = nextMap;
@@ -396,16 +415,19 @@ async function loadChanges(userId, force = false) {
 async function saveMemo(overrideText = null) {
   const u = selectedUser.value;
   if (!u || savingMemo.value) return;
+  const targetUserId = u.userId;
   const text = (overrideText !== null ? overrideText : memoDraft.value).trim();
   const chars = Array.from(text);
   const clamped = chars.length <= MEMO_MAX_LEN ? chars.join('') : chars.slice(0, MEMO_MAX_LEN).join('');
   savingMemo.value = true;
   try {
-    const r = await post('/api/dashboard/tracked/memo', { userId: u.userId, memo: clamped });
-    if (r && r.error) throw new Error(r.error);
+    const r = await post('/api/dashboard/tracked/memo', { userId: targetUserId, memo: clamped });
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     const saved = r && typeof r.memo === 'string' ? r.memo : clamped;
-    items.value = (items.value || []).map((x) => (x.userId === u.userId ? { ...x, memo: saved } : x));
-    memoDraft.value = saved;
+    items.value = (items.value || []).map((x) => (x.userId === targetUserId ? { ...x, memo: saved } : x));
+    if (selectedUser.value && selectedUser.value.userId === targetUserId) {
+      memoDraft.value = saved;
+    }
     toast(saved ? '已保存备注' : '已清空备注', 'success');
   } catch (e) {
     toast('保存备注失败：' + ((e && e.message) || e), 'error');
@@ -427,7 +449,7 @@ async function removeTracked(u) {
   removingId.value = u.userId;
   try {
     const r = await post('/api/dashboard/tracked/remove', { userId: u.userId });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     items.value = (items.value || []).filter((x) => x.userId !== u.userId);
     const nextIds = new Set(store.trackedIds);
     nextIds.delete(u.userId);
@@ -512,7 +534,7 @@ async function addTracked(user) {
   addBusy.value = true;
   try {
     const r = await post('/api/dashboard/tracked', { userId: uid, displayName: user.name });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast(r.added ? `已添加追踪「${user.name}」，正在拉取资料…` : `「${user.name}」已在追踪列表中`, r.added ? 'success' : 'info');
     addOpen.value = false;
     clearAddQuery();
@@ -540,7 +562,7 @@ async function addDirectId() {
   directBusy.value = true;
   try {
     const r = await post('/api/dashboard/tracked', { userId: id });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast(r.added ? '已添加追踪（正在拉取资料…）' : '该用户已在追踪列表中', r.added ? 'success' : 'info');
     directId.value = '';
     addOpen.value = false;
@@ -669,7 +691,7 @@ function resetRosterFilters() {
           <textarea
             v-model="memoDraft"
             class="tk-memo-input"
-            rows="2"
+            rows="3"
             :maxlength="MEMO_MAX_LEN"
             placeholder="记录来源、群组或特征备注（保存后自动同步）…"
             aria-label="追踪用户备注"
@@ -827,7 +849,7 @@ function resetRosterFilters() {
                 </div>
 
                 <!-- Other -->
-                <p v-else class="tk-diff-plain">{{ JSON.stringify(c).slice(0, 140) }}</p>
+                <p v-else class="tk-diff-plain">{{ formatOtherChange(c) }}</p>
               </div>
             </li>
           </ol>
@@ -1156,9 +1178,8 @@ function resetRosterFilters() {
 .tk-roster-list {
   display: flex;
   flex-direction: column;
-  max-height: calc(100dvh - 290px);
-  overflow-y: auto;
 }
+.tk-roster-list > * { flex-shrink: 0; }
 .tk-roster-item {
   width: 100%;
   display: flex;
@@ -1289,6 +1310,7 @@ function resetRosterFilters() {
   font-weight: 700;
   line-height: 1.25;
   color: var(--text);
+  overflow-wrap: anywhere;
 }
 .tk-hero__uid-row {
   display: inline-flex;
@@ -1336,6 +1358,13 @@ function resetRosterFilters() {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tk-fact dd > .world-link {
+  display: block;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1548,6 +1577,7 @@ function resetRosterFilters() {
   max-height: 280px;
   overflow-y: auto;
 }
+.tk-results > * { flex-shrink: 0; }
 .tk-result {
   display: flex;
   align-items: center;

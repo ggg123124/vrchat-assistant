@@ -97,10 +97,15 @@ const roomFacts = computed(() => {
   return items;
 });
 
-// Shareable VRChat launch link for this room.
+// Shareable VRChat launch link for this room (disabled for offline/private/traveling pseudo-locations).
+const isNonLaunchable = computed(() => {
+  const loc = String((inst.value && inst.value.location) || '').toLowerCase();
+  return !loc || loc === 'private' || loc.startsWith('offline') || loc.startsWith('traveling');
+});
+const canOpenWorld = computed(() => !!(inst.value && inst.value.worldId && inst.value.worldId.startsWith('wrld_') && !isNonLaunchable.value));
 const launchLink = computed(() => {
   const i = inst.value;
-  if (!i || !i.worldId) return '';
+  if (!canOpenWorld.value || !i || !i.instanceId) return '';
   return `https://vrchat.com/home/launch?worldId=${encodeURIComponent(i.worldId)}&instanceId=${encodeURIComponent(i.instanceId)}`;
 });
 
@@ -136,7 +141,7 @@ watch(() => store.instanceModal, (m) => { loadDetail(m); });
     <div v-if="inst" class="inst">
       <!-- Hero: world cover, access and region badges, copy and open actions -->
       <div class="inst-hero">
-        <div class="inst-world" v-clickable="() => openWorld(inst.worldId)">
+        <div v-if="canOpenWorld" class="inst-world" v-clickable="() => openWorld(inst.worldId)">
           <img v-if="inst.worldImageUrl" :src="imgUrl(inst.worldImageUrl)" class="inst-img" :alt="(inst.worldName || '世界') + ' 封面'" loading="lazy" @error="(e) => { e.target.style.display = 'none'; }" />
           <div v-else class="inst-img inst-img-empty"><i class="pi pi-globe" aria-hidden="true"></i></div>
           <div class="inst-wtext">
@@ -146,6 +151,13 @@ watch(() => store.instanceModal, (m) => { loadDetail(m); });
           </div>
           <i class="pi pi-angle-right inst-go" aria-hidden="true"></i>
         </div>
+        <div v-else class="inst-world inst-world--static">
+          <img v-if="inst.worldImageUrl" :src="imgUrl(inst.worldImageUrl)" class="inst-img" :alt="(inst.worldName || '世界') + ' 封面'" loading="lazy" @error="(e) => { e.target.style.display = 'none'; }" />
+          <div v-else class="inst-img inst-img-empty"><i class="pi pi-globe" aria-hidden="true"></i></div>
+          <div class="inst-wtext">
+            <strong class="inst-wname">{{ inst.worldName || inst.worldId || '未知世界' }}</strong>
+          </div>
+        </div>
         <div class="inst-meta">
           <UiBadge size="sm" :tone="accessTone(inst.accessType)">{{ inst.typeLabel || '房间' }}</UiBadge>
           <UiBadge v-if="inst.region" size="sm" mono>{{ inst.region }}</UiBadge>
@@ -154,7 +166,7 @@ watch(() => store.instanceModal, (m) => { loadDetail(m); });
         <div class="inst-actions">
           <UiButton variant="outline" icon="pi-copy" @click="copyText(inst.location, '房间位置已复制')">复制位置</UiButton>
           <UiButton v-if="launchLink" variant="outline" icon="pi-link" @click="copyText(launchLink, '房间链接已复制')">复制链接</UiButton>
-          <UiButton variant="primary" icon="pi-external-link" :disabled="!inst.worldId" @click="openWorld(inst.worldId)">打开世界</UiButton>
+          <UiButton v-if="canOpenWorld" variant="primary" icon="pi-external-link" @click="openWorld(inst.worldId)">打开世界</UiButton>
         </div>
       </div>
 
@@ -216,6 +228,8 @@ watch(() => store.instanceModal, (m) => { loadDetail(m); });
   transition: background 0.12s;
 }
 .inst-world:hover { background: var(--surface-3); }
+.inst-world--static { cursor: default; }
+.inst-world--static:hover { background: transparent; }
 .inst-img { width: 52px; height: 52px; object-fit: cover; border-radius: var(--r-sm); flex: none; border: 1px solid var(--border); background: var(--surface-3); }
 .inst-img-empty { display: flex; align-items: center; justify-content: center; color: var(--text-dim); font-size: 18px; }
 .inst-wtext { min-width: 0; flex: 1; }

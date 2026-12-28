@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue';
 import { copyText } from '../../store.js';
+import { safeHttpUrl } from '../../utils.js';
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -23,6 +24,10 @@ function handleCopy(item) {
 function handleClick(item) {
   emit('item-click', item);
 }
+
+function safeHref(item) {
+  return item && item.href ? safeHttpUrl(item.href) : '';
+}
 </script>
 
 <template>
@@ -31,14 +36,15 @@ function handleClick(item) {
       <dt class="ui-fact__label">{{ item.label }}</dt>
       <dd class="ui-fact__val" :class="{ 't-mono': item.mono }">
         <a
-          v-if="item.href"
-          :href="item.href"
+          v-if="safeHref(item)"
+          :href="safeHref(item)"
           target="_blank"
           rel="noopener noreferrer"
           class="ui-fact__link"
         >
           {{ item.linkText || item.value || '—' }}
         </a>
+        <span v-else-if="item.href" class="t-num">{{ item.linkText || item.value || '—' }}</span>
         <button
           v-else-if="item.linkText"
           type="button"

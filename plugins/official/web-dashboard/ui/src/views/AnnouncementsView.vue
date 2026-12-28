@@ -1,7 +1,7 @@
 <script setup>
-import { ref, onMounted, computed, watch } from 'vue';
+import { ref, onMounted, onActivated, computed, watch } from 'vue';
 import { get } from '../api.js';
-import { time, date, dateTime } from '../utils.js';
+import { time, date, dateTime, safeHttpUrl } from '../utils.js';
 import { openGroup, store, copyText, rememberFocusForModal, restoreFocusAfterModal } from '../store.js';
 import { toast } from '../toast.js';
 import UiPageHeader from '../components/ui/UiPageHeader.vue';
@@ -23,6 +23,7 @@ const loading = ref(false);
 // 公告图片放大预览（lightbox）
 const previewImg = ref('');
 const previewOpen = ref(false);
+const safePreviewUrl = computed(() => safeHttpUrl(previewImg.value, { allowProxy: true }));
 function openImage(src) {
   if (!src) return;
   rememberFocusForModal();
@@ -47,6 +48,7 @@ async function load() {
     if (mySeq === loadSeq) {
       data.value = r;
       loadErr.value = '';
+      markSeen();
     }
   } catch (e) {
     // 保持旧值 + 持久错误态
@@ -115,7 +117,12 @@ function markSeen() {
     store.annHasNew = false;  // 同步导航徽标
   }
 }
-watch(() => all.value.length, (n) => { if (n) markSeen(); });
+watch(() => (all.value[0] ? `${all.value[0].eventId || ''}|${all.value[0].createdAt || ''}` : ''), (key) => {
+  if (key) markSeen();
+});
+onActivated(() => {
+  if (all.value.length) markSeen();
+});
 
 function copyAnnouncement(a) {
   const head = [a.groupName, a.title].filter(Boolean).join(' · ');
@@ -185,7 +192,8 @@ onMounted(load);
               <div class="ga-info">
                 <div class="ga-line">
                   <button v-if="a.groupId" type="button" class="world-link ga-group" @click.stop="openGroup(a.groupId)">
-                    <i class="pi pi-sitemap" aria-hidden="true"></i> {{ a.groupName || a.groupId }}
+                    <i class="pi pi-sitemap" aria-hidden="true"></i>
+                    <span class="ga-group-txt">{{ a.groupName || a.groupId }}</span>
                   </button>
                   <b class="ga-title" :title="a.title || '（无标题）'">{{ a.title || '（无标题）' }}</b>
                   <UiBadge v-if="isNew(a)" tone="danger">新</UiBadge>
@@ -228,7 +236,7 @@ onMounted(load);
     >
       <div v-if="previewImg" class="ga-preview">
         <img :src="previewImg" class="ga-preview-img" alt="公告图片预览" @error="(e) => { e.target.alt = '图片加载失败（链接可能已过期）'; }" />
-        <a class="world-link ga-preview-open" :href="previewImg" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 新标签打开</a>
+        <a v-if="safePreviewUrl" class="world-link ga-preview-open" :href="safePreviewUrl" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 新标签打开</a>
       </div>
     </Dialog>
   </div>
@@ -248,7 +256,9 @@ onMounted(load);
 .ga-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ga-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }
 .ga-line { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
-.ga-group { background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; font-size: 11px; flex: none; font-family: inherit; }
+.ga-group { background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 2px 9px; font-size: 11px; flex: 0 1 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: inherit; }
+.ga-group .pi { flex: none; }
+.ga-group-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ga-group:hover { border-color: var(--accent); }
 .ga-title { font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 1 140px; }
 .ga-time { font-size: 11px; color: var(--text-dim); margin-left: auto; flex: none; }

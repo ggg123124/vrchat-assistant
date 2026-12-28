@@ -42,7 +42,7 @@ const REMOTE_TYPES = [
   { type: 'worlds', kind: 'world', label: '世界' },
   { type: 'groups', kind: 'group', label: '群组' },
 ];
-const KIND_ICON = { user: 'pi-user', world: 'pi-globe', group: 'pi-users' };
+
 
 const visible = computed({
   get: () => store.quickSearchOpen,
@@ -57,9 +57,13 @@ const activeIdx = ref(0);
 const inputRef = ref(null);
 const searchGuard = createSeqGuard();
 let timer = null;
+let skipReturnFocus = false;
 
 // Return focus to the opener after the dialog finishes closing (PrimeVue refocuses once more after after-hide).
-function returnFocus() { setTimeout(() => restoreFocusAfterModal(), 0); }
+function returnFocus() {
+  if (skipReturnFocus) { skipReturnFocus = false; return; }
+  setTimeout(() => restoreFocusAfterModal(), 0);
+}
 function focusInput() { if (inputRef.value) inputRef.value.focus(); }
 
 const query = computed(() => q.value.trim().toLowerCase());
@@ -111,10 +115,11 @@ watch(flat, (list) => {
 });
 
 watch(() => store.quickSearchOpen, (v) => {
-  if (!v) return;
   clearTimeout(timer);
   searchGuard.begin('');
   searching.value = false;
+  if (!v) return;
+  skipReturnFocus = false;
   q.value = '';
   remote.value = [];
   remoteErr.value = '';
@@ -185,6 +190,7 @@ onUnmounted(() => { clearTimeout(timer); searchGuard.begin(''); });
 
 function pick(item) {
   if (!item) return;
+  if (item.kind !== 'page') skipReturnFocus = true;
   store.quickSearchOpen = false;
   if (item.kind === 'page') setView(item.view);
   else if (item.kind === 'friend') openUser(item.id);
@@ -297,6 +303,7 @@ function onKey(e) {
 <style scoped>
 .qs-body { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .qs-list { display: flex; flex-direction: column; gap: 10px; max-height: min(56dvh, 460px); overflow-y: auto; min-width: 0; }
+.qs-list > * { flex-shrink: 0; }
 .qs-sec { display: flex; flex-direction: column; gap: 2px; }
 .qs-label {
   display: flex;

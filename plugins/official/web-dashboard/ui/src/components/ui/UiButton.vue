@@ -9,6 +9,7 @@ const props = defineProps({
   loading: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
   active: { type: Boolean, default: false },
+  toggle: { type: Boolean, default: false },
   block: { type: Boolean, default: false },
   type: { type: String, default: 'button' },
   title: { type: String, default: '' },
@@ -45,7 +46,7 @@ const rightIconClass = computed(() => toIconClass(props.iconRight));
     :title="title || undefined"
     :aria-label="ariaLabel || title || undefined"
     :aria-busy="loading || undefined"
-    :aria-pressed="active ? true : undefined"
+    :aria-pressed="(toggle || active) ? String(!!active) : undefined"
   >
     <i v-if="leftIconClass" :class="leftIconClass" aria-hidden="true"></i>
     <span v-if="$slots.default" class="ui-btn__label"><slot /></span>

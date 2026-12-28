@@ -1,6 +1,15 @@
 // 工具函数（移植自旧 util.js，VRCX 对齐的标准值）
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+// 外部链接/图片链接安全校验：仅允许 http(s) URL（可选放行本服务 image-proxy 相对路径）
+export function safeHttpUrl(u, { allowProxy = false } = {}) {
+  const s = String(u ?? '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (allowProxy && s.startsWith('/api/dashboard/image-proxy?')) return s;
+  return '';
+}
+
 // 统一时间解析：后端 SQLite 的 datetime('now') 产出无时区 UTC 串 "YYYY-MM-DD HH:MM:SS"，
 // 直接 new Date() 会被当成浏览器本地时间（UTC+8 设备偏移 8 小时，实测 tracked 列表"最近变化 8 小时前"）。
 // 凡无时区标记的 SQLite 格式一律补 'Z' 按 UTC 解析；空格+Z 形态（YYYY-MM-DD HH:MM:SSZ）也按 UTC；
@@ -76,8 +85,9 @@ export function specialLocationLabel(loc) {
 /** 仅邀请 / 私人实例的**唯一判据入口**（位置行左右两端共用，别再各写一份）。
  *  ⚠️ 只管这两个类型：`parseLoc` 对真实位置串只会产出 `private`（`~private(usr)`）或 `invite+`（再带 `~canRequestInvite`）——
  *  **不会产出 `invite`**，所以写 p.type === 'invite' 是恒假死判据（2026-10-18 复审 💡1 指出）。
- *  纯值 `private` 走 specialLocationLabel 的 direct 映射，不进这里。 */
+ *  纯值 `private` 也视为私人房间，确保详情/搜索/模板与 `specialLocationLabel()` 语义一致。 */
 export function isPrivateInstance(loc) {
+  if (String(loc || '').trim().toLowerCase() === 'private') return true;
   const p = parseLoc(loc || '');
   return !!(p && (p.type === 'private' || p.type === 'invite+'));
 }
@@ -258,11 +268,16 @@ export const TRUST_COLORS = {
   troll: 'var(--trust-troll)',      // 劣迹玩家 暗红
 };
 export function trustColor(t) {
-  const s = String(t || '').toLowerCase();
+  const s = String(t || '').trim().toLowerCase();
   if (!s) return '';
   if (s.includes('troll')) return TRUST_COLORS.troll;
   if (s.includes('team') || s.includes('moderator') || s.includes('vip') || s.includes('admin')) return TRUST_COLORS.vip;
-  if (s.includes('veteran') || s.includes('trusted')) return TRUST_COLORS.veteran;   // Trusted User
+  // VRChat 原始 tag 与等级名语义反直觉：必须先精确匹配 system_trust_* 再走通用子串
+  if (s.includes('system_trust_veteran') || s.includes('system_trust_legend')) return TRUST_COLORS.veteran;
+  if (s.includes('system_trust_trusted')) return TRUST_COLORS.trusted;
+  if (s.includes('system_trust_known')) return TRUST_COLORS.known;
+  if (s.includes('system_trust_basic')) return TRUST_COLORS.basic;
+  if (s.includes('veteran') || s.includes('legend') || s.includes('trusted')) return TRUST_COLORS.veteran;   // Trusted User
   if (s.includes('known')) return TRUST_COLORS.trusted;                               // Known User
   if (s.includes('new') || s.includes('basic')) return TRUST_COLORS.basic;            // New User
   if (s.includes('user')) return TRUST_COLORS.known;                                  // User

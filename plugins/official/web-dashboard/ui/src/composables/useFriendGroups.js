@@ -44,8 +44,8 @@ export function useFriendGroups() {
   function sameInstanceOf(list) {
     const me = store.me;
     if (!me || !me.location) return [];
-    const myLoc = me.location;
-    if (myLoc === 'offline' || myLoc === 'traveling' || !myLoc.includes(':')) return [];
+    const myLoc = String(me.location);
+    if (myLoc.startsWith('offline') || myLoc.startsWith('traveling') || !myLoc.includes(':')) return [];
     return (list || []).filter((f) => f.location === myLoc);
   }
 
@@ -183,8 +183,9 @@ export function useFriendGroups() {
   }
   function avatarOf(f) { return f.userIcon || f.avatarUrl || ''; }
   function groupIcon(g) {
-    const f = g.list && g.list[0];
-    return (f && f.worldImageUrl) ? f.worldImageUrl : '';
+    const list = g && g.list;
+    const f = Array.isArray(list) ? list.find((m) => m && m.worldImageUrl) : null;
+    return f ? f.worldImageUrl : '';
   }
   function nameFor(f) { return store.nicknameMap[f.userId] || f.displayName || '?'; }
 

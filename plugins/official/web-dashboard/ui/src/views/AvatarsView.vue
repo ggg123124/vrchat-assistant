@@ -29,6 +29,7 @@ async function load() {
   loading.value = true;
   try {
     const r = await get('/api/dashboard/avatars?limit=40');
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     if (mySeq === loadSeq) {
       myAvatars.value = cleanList((r && r.avatars) || []);
       favAvatars.value = cleanList((r && r.favoriteAvatars) || []);
@@ -81,7 +82,7 @@ async function toggleFav(a) {
   favBusy.value = id;
   try {
     const r = await post('/api/dashboard/avatar/favorite', { avatarId: id, favorite: !fav });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     if (fav) favAvatars.value = favAvatars.value.filter((f) => idOf(f) !== id);
     else favAvatars.value = [a, ...favAvatars.value];
     toast(fav ? '已取消收藏' : '已收藏', 'success');
@@ -100,7 +101,7 @@ async function selectAvatar(a) {
   selecting.value = id;
   try {
     const r = await post('/api/dashboard/avatar/select', { avatarId: id });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     currentAvatarId.value = id;
     toast('已切换当前模型：' + (a.name || id), 'success');
   } catch (e) {

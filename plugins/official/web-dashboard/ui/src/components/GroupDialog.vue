@@ -24,6 +24,8 @@ const hasPosts = computed(() => posts.value.length > 0);
 const loading = ref(false);
 // Persistent error state, so a failed request never looks like an empty group.
 const loadErr = ref('');
+const annErr = ref('');
+const postsErr = ref('');
 const tab = ref('ann');
 
 const loadGuard = createSeqGuard();
@@ -33,6 +35,8 @@ watch(() => store.groupModal, (m) => {
   announcements.value = [];
   posts.value = [];
   loadErr.value = '';
+  annErr.value = '';
+  postsErr.value = '';
   tab.value = 'ann';
   if (m) loadGroup();
   else {
@@ -48,26 +52,39 @@ async function loadGroup() {
   const rec = loadGuard.begin(gid);
   loading.value = true;
   loadErr.value = '';
+  annErr.value = '';
+  postsErr.value = '';
   try {
     // Each of the three requests lands on its own as soon as it returns, so a fast
     // announcements response is not held back by a slow group-info response.
     const fails = [];
-    const land = async (url, assign) => {
+    const land = async (url, assign, onErr) => {
       try {
         const v = await get(url);
         if (!loadGuard.isCurrent(rec)) return;   // switched to another group: discard this response
         // The backend can answer HTTP 200 with an error or message field; never write that into normal state.
         if (v && !v.error && !(v.message && /失败|error|timeout|超时/i.test(String(v.message)))) assign(v);
-        else if (v && (v.error || v.message)) fails.push(String(v.error || v.message));
-      } catch (e) { fails.push(String((e && e.message) || e)); }
+        else if (v && (v.error || v.message)) {
+          const msg = String(v.error || v.message);
+          fails.push(msg);
+          if (onErr) onErr(msg);
+        }
+      } catch (e) {
+        if (!loadGuard.isCurrent(rec)) return;
+        const msg = String((e && e.message) || e);
+        fails.push(msg);
+        if (onErr) onErr(msg);
+      }
     };
     await Promise.all([
       land(`/api/dashboard/group?groupId=${encodeURIComponent(gid)}`,
         (v) => { g.value = v; }),
       land(`/api/dashboard/group-announcements?groupId=${encodeURIComponent(gid)}`,
-        (v) => { announcements.value = (v && v.announcements) || []; }),
+        (v) => { announcements.value = (v && v.announcements) || []; },
+        (msg) => { annErr.value = msg; }),
       land(`/api/dashboard/group-posts?groupId=${encodeURIComponent(gid)}&n=30`,
-        (v) => { posts.value = (v && v.posts) || []; }),
+        (v) => { posts.value = (v && v.posts) || []; },
+        (msg) => { postsErr.value = msg; }),
     ]);
     if (!loadGuard.isCurrent(rec)) return;
     if ((!g.value || !g.value.groupId) && fails.length) {
@@ -113,7 +130,7 @@ const iconUrl = computed(() => {
 
 function openVrcPage() {
   if (!g.value || !g.value.groupId) return;
-  window.open(`https://vrchat.com/home/group/${g.value.groupId}`, '_blank', 'noopener');
+  window.open(`https://vrchat.com/home/group/${encodeURIComponent(g.value.groupId)}`, '_blank', 'noopener');
 }
 
 const joinLabels = { open: '开放', invite: '邀请制', closed: '关闭', request: '申请制' };
@@ -194,6 +211,15 @@ function accessTone(access) {
 
       <UiFactList :items="groupFacts" :columns="2" />
 
+      <UiStatePanel
+        v-if="annErr || postsErr"
+        state="error"
+        compact
+        title="部分群组内容加载失败"
+        :description="[annErr ? '公告：' + annErr : '', postsErr ? '帖子：' + postsErr : ''].filter(Boolean).join('；')"
+        @retry="loadGroup"
+      />
+
       <!-- Tabs: announcements / posts / group rooms; a tab without content is hidden -->
       <UiSegmented v-if="tabOptions.length" v-model="tab" :options="tabOptions" aria-label="群组内容分区" />
 
@@ -271,10 +297,11 @@ function accessTone(access) {
   background: var(--surface-2);
 }
 .gd-banner img { width: 100%; height: 160px; object-fit: cover; display: block; }
-.gd-header { display: flex; align-items: flex-end; gap: 12px; min-width: 0; }
-.gd-header.has-banner { margin-top: -28px; padding: 0 12px; }
-.gd-icon { border: 2px solid var(--surface); box-shadow: 0 4px 12px var(--shadow-soft); }
-.gd-title { flex: 1; min-width: 0; padding-top: 4px; }
+.gd-header { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.gd-header.has-banner { padding: 0 12px; }
+.gd-header.has-banner .gd-icon { margin-top: -28px; position: relative; z-index: 1; }
+.gd-icon { flex: none; border: 2px solid var(--surface); box-shadow: 0 4px 12px var(--shadow-soft); }
+.gd-title { flex: 1; min-width: 0; padding-top: 8px; }
 .gd-title h3 { margin: 0; font-size: 18px; color: var(--text); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .gd-code { font-size: 12px; margin-top: 2px; color: var(--text-dim); }
 .gd-tags { display: flex; gap: 6px; flex-wrap: wrap; }

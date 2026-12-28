@@ -1,7 +1,7 @@
 <script setup>
 import { ref, onMounted, onUnmounted, computed } from 'vue';
 import { get, post, imgUrl } from '../api.js';
-import { time, date } from '../utils.js';
+import { time, date, safeHttpUrl } from '../utils.js';
 import { openWorld, rememberFocusForModal, restoreFocusAfterModal } from '../store.js';
 import { toast } from '../toast.js';
 import { confirm } from '../confirm.js';
@@ -33,9 +33,24 @@ const tabNoun = computed(() => (tab.value === 'prints' ? '照片' : '图片'));
 
 // 预览弹窗关闭后把焦点还给打开它的缩略图（同 BOOTH 详情）。
 // 延一帧是因为 PrimeVue 在 after-hide 之后还会把焦点摆回弹窗自己的 Close 按钮。
-function returnFocus() { setTimeout(() => restoreFocusAfterModal(), 0); }
-function openPreview(p) { rememberFocusForModal(); preview.value = p; previewOpen.value = true; }
+let skipReturnFocus = false;
+function returnFocus() {
+  if (skipReturnFocus) {
+    skipReturnFocus = false;
+    return;
+  }
+  setTimeout(() => restoreFocusAfterModal(), 0);
+}
+function setPreview(p) { preview.value = p; }
+function openPreview(p) { rememberFocusForModal(); setPreview(p); previewOpen.value = true; }
 function closePreview() { previewOpen.value = false; preview.value = null; }
+function openPreviewWorld(worldId) {
+  if (!worldId) return;
+  skipReturnFocus = true;
+  closePreview();
+  restoreFocusAfterModal();
+  openWorld(worldId);
+}
 
 const idOf = (p) => (p && (p.printId || p.fileId)) || '';
 
@@ -47,7 +62,7 @@ async function loadPrints() {
   try {
     const r = await get('/api/dashboard/prints?limit=100');
     if (!printsGuard.isCurrent(rec)) return;
-    if (r && r.error) throw new Error(r.error);
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     prints.value = cleanList((r && r.prints) || []);
     errs.value = { ...errs.value, prints: '' };
   } catch (e) {
@@ -66,7 +81,7 @@ async function loadGallery() {
   try {
     const r = await get('/api/dashboard/gallery?limit=100');
     if (!galleryGuard.isCurrent(rec)) return;
-    if (r && r.error) throw new Error(r.error);
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     gallery.value = cleanList((r && r.images) || []);
     errs.value = { ...errs.value, gallery: '' };
   } catch (e) {
@@ -93,7 +108,7 @@ async function removeMedia(p) {
     const r = isPrint
       ? await post('/api/dashboard/prints/remove', { printId: p.printId })
       : await post('/api/dashboard/gallery/remove', { fileId: p.fileId });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast('已删除' + (isPrint ? '照片' : '图片'), 'success');
     await (isPrint ? loadPrints() : loadGallery());
   } catch (e) {
@@ -145,6 +160,7 @@ const fmtNote = (p) => (p.note || '').slice(0, 40);
 
 // 预览导航
 const previewUrl = computed(() => (preview.value ? imgUrl(preview.value.downloadUrl) : ''));
+const safePreviewUrl = computed(() => safeHttpUrl(previewUrl.value, { allowProxy: true }));
 const previewDate = computed(() => {
   const p = preview.value;
   if (!p) return '';
@@ -158,12 +174,12 @@ function previewIndex() {
 function prevItem() {
   const list = items.value || [];
   const i = previewIndex();
-  if (list.length && i >= 0) openPreview(list[(i - 1 + list.length) % list.length]);
+  if (list.length && i >= 0) setPreview(list[(i - 1 + list.length) % list.length]);
 }
 function nextItem() {
   const list = items.value || [];
   const i = previewIndex();
-  if (list.length && i >= 0) openPreview(list[(i + 1) % list.length]);
+  if (list.length && i >= 0) setPreview(list[(i + 1) % list.length]);
 }
 // 预览打开时支持左右方向键
 function onKey(e) {
@@ -201,7 +217,7 @@ async function onFileChosen(ev) {
     const r = isPrint
       ? await post('/api/dashboard/prints/upload', { data, note: '' })
       : await post('/api/dashboard/gallery/upload', { data });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast(isPrint ? '照片已上传到拍立得' : '图片已上传到图库', 'success');
     await (isPrint ? loadPrints() : loadGallery());
   } catch (e) {
@@ -246,6 +262,7 @@ function hideImg(e) {
     <UiChipGroup
       v-if="tab === 'prints' && worldOptions.length > 1"
       v-model="worldFilter"
+      class="pr-world-chips"
       :options="worldOptions"
       aria-label="按世界筛选"
     />
@@ -325,13 +342,13 @@ function hideImg(e) {
         <div class="pr-pinfo">
           <span v-if="fmtNote(preview)" class="pr-pnote">{{ preview.note }}</span>
           <div class="pr-pmeta">
-            <button v-if="tab === 'prints' && preview.worldId" type="button" class="world-link pr-pworld" @click="openWorld(preview.worldId)">
+            <button v-if="tab === 'prints' && preview.worldId" type="button" class="world-link pr-pworld" @click="openPreviewWorld(preview.worldId)">
               <i class="pi pi-globe" aria-hidden="true"></i> {{ preview.worldName || preview.worldId }}
             </button>
             <span v-if="preview.authorName || preview.ownerId" class="pr-pauthor">
               <i class="pi pi-user" aria-hidden="true"></i> {{ preview.authorName || preview.ownerId }}
             </span>
-            <a class="world-link pr-open" :href="previewUrl" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 打开原图</a>
+            <a v-if="safePreviewUrl" class="world-link pr-open" :href="safePreviewUrl" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 打开原图</a>
           </div>
           <small class="pr-pid t-mono">{{ preview.printId || preview.fileId }}</small>
         </div>
@@ -344,6 +361,9 @@ function hideImg(e) {
 .pr { min-width: 0; }
 .pr-file { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
 .pr-search { flex: 1 1 200px; max-width: 320px; margin-left: auto; }
+.pr-world-chips :deep(.ui-chip) { max-width: 220px; }
+.pr-world-chips :deep(.ui-chip > span:first-of-type) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-world-chips :deep(.ui-chip__cnt) { flex: none; }
 .pr-card { position: relative; padding: 0; overflow: hidden; }
 .pr-cardbtn { display: block; width: 100%; padding: 0; margin: 0; border: none; background: none; color: inherit; font-family: inherit; text-align: left; cursor: pointer; }
 .pr-cardbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
