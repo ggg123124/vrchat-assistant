@@ -28,6 +28,16 @@ export const CACHE_TTLS = Object.freeze({
 });
 
 const PERSIST_KV_MAX = 500;
+const PERSIST_DB_CAP = 200;
+const PERSIST_DB_PRUNE_THRESHOLD = 250;
+
+export function isCacheablePayload(val) {
+  return val != null && !(typeof val === 'object' && (val.error || val.ok === false));
+}
+
+function escapeLike(str) {
+  return String(str).replace(/[\\%_]/g, '\\$&');
+}
 
 export function createDashboardState() {
   return {
@@ -51,6 +61,9 @@ export function createDashboardState() {
     _inflight: new Map(),
     _kv: new Map(),
     _cacheTable: null,
+    _dbRowCount: 0,
+    _dbWritesSincePrune: 0,
+    _log: null,
   };
 }
 
@@ -66,19 +79,69 @@ export function getStale(state, key) {
   return (entry && entry.data) ? entry.data : null;
 }
 
+function prunePersistentTable(state) {
+  const table = state && state._cacheTable;
+  if (!table) return;
+  try {
+    const cntRow = table.get('SELECT COUNT(*) AS n FROM cache');
+    const total = Number(cntRow && cntRow.n) || 0;
+    if (total > PERSIST_DB_CAP) {
+      table.run(
+        'DELETE FROM cache WHERE key NOT IN (SELECT key FROM cache ORDER BY updated_at DESC LIMIT $cap)',
+        { $cap: PERSIST_DB_CAP }
+      );
+      state._dbRowCount = PERSIST_DB_CAP;
+      state._log?.(`[dashboard] 持久化缓存表超限，已按 updated_at 裁剪至 ${PERSIST_DB_CAP} 行（原 ${total} 行）`);
+    } else {
+      state._dbRowCount = total;
+    }
+    state._dbWritesSincePrune = 0;
+  } catch { /* ignore prune failure */ }
+}
+
 function writePersistentRow(state, key, val, at) {
   const table = state && state._cacheTable;
   if (!table) return;
   try {
     if (val === null || val === undefined) {
       table.run('DELETE FROM cache WHERE key = $k', { $k: key });
+      state._dbRowCount = Math.max(0, (state._dbRowCount || 0) - 1);
     } else {
       table.run(
         'INSERT OR REPLACE INTO cache (key, payload, updated_at) VALUES ($k, $p, $t)',
         { $k: key, $p: JSON.stringify(val), $t: at }
       );
+      state._dbWritesSincePrune = (state._dbWritesSincePrune || 0) + 1;
+      if (state._dbWritesSincePrune >= PERSIST_DB_PRUNE_THRESHOLD
+        || (state._dbRowCount || 0) + state._dbWritesSincePrune > PERSIST_DB_PRUNE_THRESHOLD) {
+        prunePersistentTable(state);
+      }
     }
   } catch { /* ignore persistence failure */ }
+}
+
+export function invalidateCachePrefix(state, baseKey) {
+  if (!state || !baseKey) return;
+  const prefix = `${baseKey}:`;
+  if (Object.hasOwn(CACHE_TTLS, baseKey) && state[baseKey]) {
+    state[baseKey].at = 0;
+    state[baseKey].data = null;
+  }
+  if (state._kv) {
+    for (const k of [...state._kv.keys()]) {
+      if (k === baseKey || k.startsWith(prefix)) state._kv.delete(k);
+    }
+  }
+  const table = state._cacheTable;
+  if (table) {
+    try {
+      table.run(
+        "DELETE FROM cache WHERE key = $k OR key LIKE $p ESCAPE '\\'",
+        { $k: baseKey, $p: `${escapeLike(prefix)}%` }
+      );
+      prunePersistentTable(state);
+    } catch { /* ignore persistence failure */ }
+  }
 }
 
 export function setCached(state, key, data, at = Date.now()) {
@@ -97,21 +160,50 @@ export function attachPersistentCache(state, api) {
   if (!state || !api?.db || typeof api.db.table !== 'function') return state;
   if (!state._kv) state._kv = new Map();
   if (!state._inflight) state._inflight = new Map();
+  state._log = typeof api?.log === 'function' ? api.log.bind(api) : null;
   try {
     const table = api.db.table('cache');
     table.exec('CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL)');
     state._cacheTable = table;
-    const rows = table.all('SELECT key, payload, updated_at FROM cache');
+    const rows = table.all('SELECT key, payload, updated_at FROM cache ORDER BY updated_at DESC');
+    const kept = [];
+    let corruptRemoved = 0;
     for (const row of rows) {
       if (!row || !row.key) continue;
       let data;
-      try { data = JSON.parse(row.payload); } catch { continue; }
+      try {
+        data = JSON.parse(row.payload);
+      } catch {
+        try { table.run('DELETE FROM cache WHERE key = $k', { $k: row.key }); } catch { /* ignore */ }
+        corruptRemoved++;
+        state._log?.(`[dashboard] 已清理损坏的持久化缓存行: ${row.key}`);
+        continue;
+      }
       const at = Number(row.updated_at) || 0;
-      setBoundedMap(state._kv, row.key, { at, data }, PERSIST_KV_MAX);
-      if (Object.hasOwn(CACHE_TTLS, row.key) && Object.hasOwn(state, row.key) && state[row.key]) {
-        state[row.key] = { at, data };
+      if (kept.length < PERSIST_DB_CAP) {
+        kept.push({ key: row.key, at, data });
       }
     }
+    const validTotal = rows.length - corruptRemoved;
+    if (validTotal > PERSIST_DB_CAP) {
+      try {
+        table.run(
+          'DELETE FROM cache WHERE key NOT IN (SELECT key FROM cache ORDER BY updated_at DESC LIMIT $cap)',
+          { $cap: PERSIST_DB_CAP }
+        );
+        state._log?.(`[dashboard] 启动时已裁剪持久化缓存表至 ${PERSIST_DB_CAP} 行（原有效 ${validTotal} 行）`);
+      } catch { /* ignore */ }
+    }
+    // 逆序插入 _kv 以保持 LRU 顺序（最旧在头部，最新在尾部）
+    for (let i = kept.length - 1; i >= 0; i--) {
+      const { key, at, data } = kept[i];
+      setBoundedMap(state._kv, key, { at, data }, PERSIST_KV_MAX);
+      if (Object.hasOwn(CACHE_TTLS, key) && Object.hasOwn(state, key) && state[key]) {
+        state[key] = { at, data };
+      }
+    }
+    state._dbRowCount = kept.length;
+    state._dbWritesSincePrune = 0;
   } catch { /* safe fallback when DB unavailable */ }
   return state;
 }
@@ -129,7 +221,14 @@ export function persistGet(state, key) {
     try {
       const row = state._cacheTable.get('SELECT payload, updated_at FROM cache WHERE key = $k', { $k: key });
       if (row) {
-        const data = JSON.parse(row.payload);
+        let data;
+        try {
+          data = JSON.parse(row.payload);
+        } catch {
+          try { state._cacheTable.run('DELETE FROM cache WHERE key = $k', { $k: key }); } catch { /* ignore */ }
+          state._log?.(`[dashboard] 读取时已清理损坏的持久化缓存行: ${key}`);
+          return null;
+        }
         const at = Number(row.updated_at) || 0;
         if (!state._kv) state._kv = new Map();
         const entry = { at, data };
@@ -162,11 +261,25 @@ export function persistSet(state, key, val, at = Date.now()) {
   return val;
 }
 
-export function singleflight(state, key, fn) {
+export function singleflight(state, key, fn, timeoutMs = 25_000) {
   if (!state) return Promise.resolve().then(fn);
   const inflight = state._inflight || (state._inflight = new Map());
   if (inflight.has(key)) return inflight.get(key);
-  const p = Promise.resolve().then(fn).finally(() => {
+  let timer = null;
+  const work = Promise.resolve().then(fn);
+  const guarded = timeoutMs > 0
+    ? Promise.race([
+      work,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`singleflight timeout (${timeoutMs}ms): ${key}`));
+        }, timeoutMs);
+      }),
+    ])
+    : work;
+  work.catch(() => {});
+  const p = guarded.finally(() => {
+    if (timer) clearTimeout(timer);
     if (inflight.get(key) === p) inflight.delete(key);
   });
   inflight.set(key, p);

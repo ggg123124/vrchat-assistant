@@ -33,20 +33,46 @@ function ifNoneMatchHits(inm, tag) {
 
 function parseAcceptEncoding(res) {
   const enc = (res && res.req && res.req.headers && res.req.headers['accept-encoding']) || '';
-  const accepted = new Set();
+  const scores = new Map();
   for (const part of String(enc).toLowerCase().split(',')) {
     const [namePart, ...params] = part.split(';');
     const name = namePart.trim();
     if (!name) continue;
-    const qZero = params.some((p) => /^q=0(?:\.0+)?$/.test(p.trim()));
-    if (!qZero) accepted.add(name);
+    let q = 1;
+    let invalid = false;
+    for (const p of params) {
+      const trimmed = p.trim();
+      const m = trimmed.match(/^q\s*=\s*([0-9]+(?:\.[0-9]+)?)$/);
+      if (m) {
+        q = Number(m[1]);
+        if (!Number.isFinite(q) || q < 0 || q > 1) invalid = true;
+      } else if (/^q\s*=/.test(trimmed)) {
+        invalid = true;
+      }
+    }
+    if (invalid) continue;
+    scores.set(name, q);
   }
-  return accepted;
+  return scores;
+}
+
+function pickEncoding(scores, candidates) {
+  const wildcard = scores.has('*') ? scores.get('*') : 0;
+  let best = '';
+  let bestQ = 0;
+  for (const name of candidates) {
+    const q = scores.has(name) ? scores.get(name) : wildcard;
+    if (q > bestQ) {
+      best = name;
+      bestQ = q;
+    }
+  }
+  return best;
 }
 
 // 客户端接受 gzip 且 body 足够大时压缩——动态流 JSON ~80KB→~12KB，单文件页面 1.27MB→~300KB（家宽上行显著提速）
 function acceptsGzip(res) {
-  return parseAcceptEncoding(res).has('gzip');
+  return pickEncoding(parseAcceptEncoding(res), ['gzip']) === 'gzip';
 }
 
 export function sendJson(res, payload, status = 200) {
@@ -56,6 +82,7 @@ export function sendJson(res, payload, status = 200) {
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      'Vary': 'Accept-Encoding',
       'Content-Encoding': 'gzip',
       'Content-Length': gz.length,
     });
@@ -64,6 +91,7 @@ export function sendJson(res, payload, status = 200) {
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Vary': 'Accept-Encoding',
     'Content-Length': body.length,
   });
   res.end(body);
@@ -121,8 +149,7 @@ export function sendHtml(res, html) {
     return res.end();
   }
   if (body.length > 1024) {
-    const encs = parseAcceptEncoding(res);
-    const chosen = encs.has('br') ? 'br' : (encs.has('gzip') ? 'gzip' : '');
+    const chosen = pickEncoding(parseAcceptEncoding(res), ['br', 'gzip']);
     if (chosen) {
       const compressed = compressHtmlCached(tag, body, chosen);
       res.writeHead(200, {
@@ -152,20 +179,43 @@ export function parseLimit(value, fallback, maximum) {
   return Math.min(Math.max(Math.trunc(limit), 1), maximum);
 }
 
-export function readJsonBody(req, maxBytes = 1_000_000) {
+export function readJsonBody(req, maxBytesOrOpts = 1_000_000) {
+  const maxBytes = typeof maxBytesOrOpts === 'object' && maxBytesOrOpts !== null
+    ? (Number(maxBytesOrOpts.maxBytes) || 1_000_000)
+    : maxBytesOrOpts;
   return new Promise((resolve, reject) => {
-    let body = '';
+    const chunks = [];
     let bytes = 0;
-    let tooLarge = false;
+    let settled = false;
+    const settle = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
     req.on('data', (chunk) => {
-      bytes += chunk.length;
-      if (bytes > maxBytes) { tooLarge = true; body = ''; req.destroy(); return; }
-      body += chunk;
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > maxBytes) {
+        chunks.length = 0;
+        settle(reject, new Error('请求体超过上限'));
+        if (typeof req.destroy === 'function') req.destroy();
+        return;
+      }
+      chunks.push(buf);
     });
     req.on('end', () => {
-      if (tooLarge) { reject(new Error('请求体超过上限')); return; }
-      try { resolve(body ? JSON.parse(body) : {}); } catch { reject(new Error('请求体不是有效 JSON')); }
+      if (settled) return;
+      const text = chunks.length ? Buffer.concat(chunks, bytes).toString('utf8') : '';
+      try {
+        settle(resolve, text ? JSON.parse(text) : {});
+      } catch {
+        settle(reject, new Error('请求体不是有效 JSON'));
+      }
     });
-    req.on('error', reject);
+    req.on('error', (err) => settle(reject, err));
+    req.on('close', () => {
+      if (!settled) settle(reject, new Error('请求连接已关闭'));
+    });
   });
 }

@@ -14,21 +14,44 @@ const ALLOWED_HOSTS = [
   'files.vrchat.cloud',
 ];
 
-// 内存 LRU 简易缓存（最大缓存 120 张最近头像/缩略图，避免重复回源）
-const imageCache = new Map();
-const MAX_CACHE = 120;
+const ALLOWED_IMAGE_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+]);
 
-// 磁盘缓存：持久化，30 天 TTL
-const CACHE_DIR = path.join(__dirname, '..', '..', '..', '..', '..', 'data', 'img-cache');
+// 内存 LRU 简易缓存（最大 120 张且总字节数不超过 32MB，避免重复回源或内存膨胀）
+const imageCache = new Map();
+let imageCacheBytes = 0;
+const MAX_CACHE = 120;
+const MAX_CACHE_BYTES = 32 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
+const MAX_REDIRECTS = 3;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+// 磁盘缓存：持久化，30 天 TTL；优先遵守 VRC_MONITOR_DIR / VRC_MONITOR_DB_PATH
+const DEFAULT_CACHE_DIR = path.join(__dirname, '..', '..', '..', '..', '..', 'data', 'img-cache');
 const DISK_TTL = 30 * 24 * 60 * 60 * 1000;
+
+function getCacheDir() {
+  if (process.env.VRC_MONITOR_DIR) {
+    return path.join(process.env.VRC_MONITOR_DIR, 'img-cache');
+  }
+  if (process.env.VRC_MONITOR_DB_PATH) {
+    return path.join(path.dirname(process.env.VRC_MONITOR_DB_PATH), 'img-cache');
+  }
+  return DEFAULT_CACHE_DIR;
+}
 
 const MEM_TTL = 3600 * 1000 * 6;
 const DISK_PRUNE_INTERVAL = 6 * 3600 * 1000;
 let lastPruneAt = 0;
 let pruneInflight = null;
 
-// 失败/超时 URL 负缓存（60s 短 TTL，最多 500 条），避免重复回源阻塞并发池
+// 404/410 永久缺失负缓存 60s；429/5xx/超时/网络异常短冷却 5s（no-store，避免长期误伤）
 const NEG_TTL = 60_000;
+const TRANSIENT_NEG_TTL = 5_000;
 const MAX_NEG_CACHE = 500;
 const negCache = new Map();
 
@@ -45,11 +68,16 @@ export const IMAGE_PROXY_LIMITS = {
   MAX_WAIT_QUEUE,
   FETCH_TIMEOUT_MS,
   NEG_TTL,
+  TRANSIENT_NEG_TTL,
   MAX_NEG_CACHE,
+  MAX_RESPONSE_BYTES,
+  MAX_CACHE_BYTES,
+  MAX_REDIRECTS,
 };
 
 export function resetImageProxyState() {
   imageCache.clear();
+  imageCacheBytes = 0;
   negCache.clear();
   inflightFetches.clear();
   while (slotWaiters.length > 0) {
@@ -59,32 +87,47 @@ export function resetImageProxyState() {
   inflight = 0;
 }
 
+function isAllowedTarget(parsed) {
+  if (!parsed || parsed.protocol !== 'https:') return false;
+  return ALLOWED_HOSTS.some((h) => parsed.hostname === h || parsed.hostname.endsWith('.' + h));
+}
+
+function deleteMemCache(url) {
+  const prev = imageCache.get(url);
+  if (!prev) return;
+  imageCacheBytes = Math.max(0, imageCacheBytes - (prev.buffer ? prev.buffer.length : 0));
+  imageCache.delete(url);
+}
+
 function setMemCache(url, entry) {
-  if (imageCache.has(url)) imageCache.delete(url);
-  while (imageCache.size >= MAX_CACHE) {
+  const size = entry && entry.buffer ? entry.buffer.length : 0;
+  if (size > MAX_CACHE_BYTES) return;
+  deleteMemCache(url);
+  while (imageCache.size > 0 && (imageCache.size >= MAX_CACHE || imageCacheBytes + size > MAX_CACHE_BYTES)) {
     const firstKey = imageCache.keys().next().value;
     if (firstKey === undefined) break;
-    imageCache.delete(firstKey);
+    deleteMemCache(firstKey);
   }
   imageCache.set(url, entry);
+  imageCacheBytes += size;
 }
 
-function isNegCached(url) {
+function getNegCache(url) {
   const entry = negCache.get(url);
-  if (!entry) return false;
-  if (Date.now() - entry.time >= NEG_TTL) {
+  if (!entry) return null;
+  if (Date.now() - entry.time >= entry.ttl) {
     negCache.delete(url);
-    return false;
+    return null;
   }
-  return true;
+  return entry;
 }
 
-function setNegCache(url) {
+function setNegCache(url, ttl = NEG_TTL, cacheControl = 'public, max-age=60') {
   if (negCache.has(url)) negCache.delete(url);
   const now = Date.now();
   if (negCache.size >= MAX_NEG_CACHE) {
     for (const [k, v] of negCache) {
-      if (now - v.time >= NEG_TTL) negCache.delete(k);
+      if (now - v.time >= v.ttl) negCache.delete(k);
     }
     while (negCache.size >= MAX_NEG_CACHE) {
       const firstKey = negCache.keys().next().value;
@@ -92,21 +135,22 @@ function setNegCache(url) {
       negCache.delete(firstKey);
     }
   }
-  negCache.set(url, { time: now });
+  negCache.set(url, { time: now, ttl, cacheControl });
 }
 
 export async function pruneDiskCache({ maxAgeMs = DISK_TTL, maxEntries = 2000 } = {}) {
   if (pruneInflight) return pruneInflight;
   pruneInflight = (async () => {
     try {
-      if (!existsSync(CACHE_DIR)) return { removed: 0 };
-      const entries = await fs.readdir(CACHE_DIR, { withFileTypes: true });
+      const cacheDir = getCacheDir();
+      if (!existsSync(cacheDir)) return { removed: 0 };
+      const entries = await fs.readdir(cacheDir, { withFileTypes: true });
       const now = Date.now();
       const kept = [];
       let removed = 0;
       for (const ent of entries) {
         if (!ent.isFile()) continue;
-        const p = path.join(CACHE_DIR, ent.name);
+        const p = path.join(cacheDir, ent.name);
         try {
           const st = await fs.stat(p);
           if (now - st.mtimeMs > maxAgeMs) {
@@ -143,9 +187,11 @@ function maybePruneDiskCache() {
 }
 
 function ensureCacheDir() {
-  if (!existsSync(CACHE_DIR)) {
-    try { mkdirSync(CACHE_DIR, { recursive: true }); } catch {}
+  const cacheDir = getCacheDir();
+  if (!existsSync(cacheDir)) {
+    try { mkdirSync(cacheDir, { recursive: true }); } catch {}
   }
+  return cacheDir;
 }
 
 function getCacheHash(url) {
@@ -181,14 +227,15 @@ function contentTypeFromExt(p) {
 }
 
 async function findCacheFile(hash) {
+  const cacheDir = getCacheDir();
   for (const ext of ['png', 'jpg', 'gif', 'webp']) {
-    const p = path.join(CACHE_DIR, `${hash}.${ext}`);
+    const p = path.join(cacheDir, `${hash}.${ext}`);
     try {
       await fs.access(p);
       return p;
     } catch {}
   }
-  const p = path.join(CACHE_DIR, hash);
+  const p = path.join(cacheDir, hash);
   try {
     await fs.access(p);
     return p;
@@ -208,22 +255,23 @@ async function readDiskCache(url) {
     }
     const buffer = await fs.readFile(filePath);
     const contentType = contentTypeFromExt(filePath) || detectContentType(buffer);
+    if (!ALLOWED_IMAGE_TYPES.has(contentType)) return null;
     return { buffer, contentType, time: stat.mtime.getTime() };
   } catch { return null; }
 }
 
 async function writeDiskCache(url, buffer, contentType) {
   try {
-    ensureCacheDir();
+    const cacheDir = ensureCacheDir();
     const hash = getCacheHash(url);
     const ext = extFromContentType(contentType);
     const fileName = ext ? `${hash}.${ext}` : hash;
     for (const e of ['', 'png', 'jpg', 'gif', 'webp']) {
       const old = e ? `${hash}.${e}` : hash;
-      const oldPath = path.join(CACHE_DIR, old);
+      const oldPath = path.join(cacheDir, old);
       try { await fs.unlink(oldPath); } catch {}
     }
-    await fs.writeFile(path.join(CACHE_DIR, fileName), buffer);
+    await fs.writeFile(path.join(cacheDir, fileName), buffer);
     maybePruneDiskCache();
   } catch {}
 }
@@ -282,48 +330,154 @@ function releaseSlot() {
   }
 }
 
-async function fetchOnce(u) {
-  try {
-    const resp = await fetch(u, {
-      headers: {
-        'User-Agent': 'VRCX-Web-Dashboard/1.0',
-        'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-      },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    return { resp, timedOut: false };
-  } catch (err) {
-    const timedOut = err?.name === 'TimeoutError'
-      || err?.name === 'AbortError'
-      || /timed?\s*out/i.test(String(err?.message || ''));
-    return { resp: null, timedOut };
+function resolveAllowedContentType(rawHeader, buffer) {
+  let mime = String(rawHeader || '').toLowerCase().split(';')[0].trim();
+  if (mime === 'image/jpg') mime = 'image/jpeg';
+  if (ALLOWED_IMAGE_TYPES.has(mime)) return mime;
+  if (mime === '' || mime === 'application/octet-stream') {
+    const detected = detectContentType(buffer);
+    return ALLOWED_IMAGE_TYPES.has(detected) ? detected : '';
   }
+  return '';
 }
 
-async function runUpstreamFetch(normUrl, req, res) {
+async function readBodyWithLimit(resp, maxBytes) {
+  const lenHeader = resp.headers && typeof resp.headers.get === 'function'
+    ? resp.headers.get('content-length')
+    : null;
+  if (lenHeader !== null && lenHeader !== undefined && lenHeader !== '') {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      try { await resp.body?.cancel?.(); } catch {}
+      throw new Error(`upstream image too large (content-length=${declared})`);
+    }
+  }
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw new Error(`upstream image exceeded ${maxBytes} bytes`);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+    } finally {
+      try { reader.releaseLock?.(); } catch {}
+    }
+    return Buffer.concat(chunks, total);
+  }
+  const buffer = Buffer.from(await resp.arrayBuffer());
+  if (buffer.length > maxBytes) {
+    throw new Error(`upstream image exceeded ${maxBytes} bytes`);
+  }
+  return buffer;
+}
+
+async function fetchOnce(initialUrl) {
+  let currentUrl = initialUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    let resp;
+    try {
+      resp = await fetch(currentUrl, {
+        headers: {
+          'User-Agent': 'VRCX-Web-Dashboard/1.0',
+          'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+    } catch (err) {
+      const timedOut = err?.name === 'TimeoutError'
+        || err?.name === 'AbortError'
+        || /timed?\s*out/i.test(String(err?.message || ''));
+      return { resp: null, timedOut, blockedRedirect: false, err };
+    }
+
+    if (resp && REDIRECT_STATUSES.has(resp.status)) {
+      const location = resp.headers && typeof resp.headers.get === 'function'
+        ? resp.headers.get('location')
+        : '';
+      try { await resp.body?.cancel?.(); } catch {}
+      if (!location) {
+        return { resp: null, timedOut: false, blockedRedirect: true, err: new Error('redirect missing location') };
+      }
+      let nextParsed;
+      try {
+        nextParsed = new URL(location, currentUrl);
+      } catch {
+        return { resp: null, timedOut: false, blockedRedirect: true, err: new Error('redirect invalid url') };
+      }
+      if (!isAllowedTarget(nextParsed)) {
+        return { resp: null, timedOut: false, blockedRedirect: true, err: new Error(`redirect blocked: ${nextParsed.origin}`) };
+      }
+      if (hop >= MAX_REDIRECTS) {
+        return { resp: null, timedOut: false, blockedRedirect: false, err: new Error(`too many redirects (>${MAX_REDIRECTS})`) };
+      }
+      currentUrl = nextParsed.href;
+      continue;
+    }
+
+    return { resp, timedOut: false, blockedRedirect: false, err: null };
+  }
+  return { resp: null, timedOut: false, blockedRedirect: false, err: new Error(`too many redirects (>${MAX_REDIRECTS})`) };
+}
+
+async function runUpstreamFetch(normUrl, req, res, logIssue) {
   const slotStatus = await waitSlot(req, res);
   if (slotStatus !== 'acquired') {
     return { ok: false, status: slotStatus };
   }
   try {
-    let { resp, timedOut } = await fetchOnce(normUrl);
-    if (!timedOut && (!resp || resp.status >= 500)) {
+    let { resp, timedOut, blockedRedirect, err } = await fetchOnce(normUrl);
+    if (!blockedRedirect && !timedOut && (!resp || resp.status >= 500)) {
       await new Promise((r) => setTimeout(r, 250));
-      ({ resp, timedOut } = await fetchOnce(normUrl));
-    } else if (!timedOut && resp && (resp.status === 404 || resp.status === 403)) {
+      ({ resp, timedOut, blockedRedirect, err } = await fetchOnce(normUrl));
+    } else if (!blockedRedirect && !timedOut && resp && (resp.status === 404 || resp.status === 403)) {
       const fallback = normUrl.replace(/\/api\/1\/image\/(file_[a-f0-9-]+)\/\d+\/\d+/, '/api/1/file/$1/1/file');
       if (fallback !== normUrl) {
-        ({ resp, timedOut } = await fetchOnce(fallback));
+        ({ resp, timedOut, blockedRedirect, err } = await fetchOnce(fallback));
       }
     }
 
-    if (!resp || !resp.ok) {
-      setNegCache(normUrl);
-      return { ok: false, status: 'failed' };
+    if (blockedRedirect) {
+      logIssue?.('redirect-blocked', err || new Error('blocked redirect'));
+      return { ok: false, status: 'blocked', cacheControl: 'no-store' };
     }
 
-    const contentType = resp.headers.get('content-type') || 'image/jpeg';
-    const buffer = Buffer.from(await resp.arrayBuffer());
+    if (!resp || !resp.ok) {
+      const isPermanent = !!(resp && (resp.status === 404 || resp.status === 410));
+      const ttl = isPermanent ? NEG_TTL : TRANSIENT_NEG_TTL;
+      const cacheControl = isPermanent ? 'public, max-age=60' : 'no-store';
+      setNegCache(normUrl, ttl, cacheControl);
+      const reason = err || new Error(`upstream status ${resp ? resp.status : 'none'}`);
+      logIssue?.(isPermanent ? 'upstream-missing' : 'upstream-transient', reason);
+      return { ok: false, status: 'failed', cacheControl };
+    }
+
+    let buffer;
+    try {
+      buffer = await readBodyWithLimit(resp, MAX_RESPONSE_BYTES);
+    } catch (readErr) {
+      setNegCache(normUrl, TRANSIENT_NEG_TTL, 'no-store');
+      logIssue?.('response-too-large', readErr);
+      return { ok: false, status: 'failed', cacheControl: 'no-store' };
+    }
+
+    const rawCt = resp.headers && typeof resp.headers.get === 'function' ? resp.headers.get('content-type') : '';
+    const contentType = resolveAllowedContentType(rawCt, buffer);
+    if (!contentType) {
+      setNegCache(normUrl, TRANSIENT_NEG_TTL, 'no-store');
+      logIssue?.('disallowed-content-type', new Error(`rejected content-type: ${rawCt || 'empty'}`));
+      return { ok: false, status: 'failed', cacheControl: 'no-store' };
+    }
+
     await writeDiskCache(normUrl, buffer, contentType);
     setMemCache(normUrl, { contentType, buffer, time: Date.now() });
     return { ok: true, contentType, buffer };
@@ -339,11 +493,20 @@ function sendSvgFallback(res, cacheControl) {
   res.writeHead(200, {
     'Content-Type': 'image/svg+xml',
     'Cache-Control': cacheControl,
+    'X-Content-Type-Options': 'nosniff',
   });
   res.end(DEFAULT_AVATAR_SVG);
 }
 
 export function registerImageProxyRoutes(api) {
+  const logIssue = (op, err) => {
+    if (api?.extLog && typeof api.extLog.failure === 'function') {
+      api.extLog.failure('image-proxy', op, err);
+    } else if (typeof api?.log === 'function') {
+      api.log(`[image-proxy] ${op}: ${err?.message || err}`);
+    }
+  };
+
   api.http.registerRoute({
     method: 'GET',
     path: '/api/dashboard/image-proxy',
@@ -352,7 +515,7 @@ export function registerImageProxyRoutes(api) {
         const urlObj = new URL(req.url, 'http://localhost');
         const targetUrl = urlObj.searchParams.get('url');
         if (!targetUrl) {
-          res.writeHead(400, { 'Content-Type': 'text/plain' });
+          res.writeHead(400, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
           return res.end('missing url parameter');
         }
 
@@ -360,16 +523,20 @@ export function registerImageProxyRoutes(api) {
         try {
           parsed = new URL(targetUrl);
         } catch {
-          res.writeHead(400, { 'Content-Type': 'text/plain' });
+          res.writeHead(400, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
           return res.end('invalid url');
+        }
+
+        if (parsed.protocol !== 'https:') {
+          res.writeHead(403, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
+          return res.end('protocol not allowed');
         }
 
         const normUrl = parsed.href;
 
-        // 安全检查：仅允许白名单域名
-        const isAllowed = ALLOWED_HOSTS.some((h) => parsed.hostname === h || parsed.hostname.endsWith('.' + h));
-        if (!isAllowed) {
-          res.writeHead(403, { 'Content-Type': 'text/plain' });
+        // 安全检查：仅允许白名单域名 + https
+        if (!isAllowedTarget(parsed)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
           return res.end('host not allowed');
         }
 
@@ -381,14 +548,16 @@ export function registerImageProxyRoutes(api) {
             'Content-Type': cached.contentType,
             'Cache-Control': 'public, max-age=86400, immutable',
             'Content-Length': cached.buffer.length,
+            'X-Content-Type-Options': 'nosniff',
           });
           return res.end(cached.buffer);
         }
-        if (cached) imageCache.delete(normUrl);
+        if (cached) deleteMemCache(normUrl);
 
-        // 2) 检查负缓存（60s 短 TTL 快速回退）
-        if (isNegCached(normUrl)) {
-          return sendSvgFallback(res, 'public, max-age=60');
+        // 2) 检查负缓存（404/410 为 60s，瞬时错误为 5s no-store）
+        const neg = getNegCache(normUrl);
+        if (neg) {
+          return sendSvgFallback(res, neg.cacheControl);
         }
 
         // 3) 检查磁盘缓存（持久化，30 天）
@@ -399,6 +568,7 @@ export function registerImageProxyRoutes(api) {
             'Content-Type': diskCached.contentType,
             'Cache-Control': 'public, max-age=86400, immutable',
             'Content-Length': diskCached.buffer.length,
+            'X-Content-Type-Options': 'nosniff',
           });
           return res.end(diskCached.buffer);
         }
@@ -407,7 +577,7 @@ export function registerImageProxyRoutes(api) {
         while (!req?.destroyed && !res?.destroyed && !res?.writableEnded) {
           let p = inflightFetches.get(normUrl);
           if (!p) {
-            const created = runUpstreamFetch(normUrl, req, res).finally(() => {
+            const created = runUpstreamFetch(normUrl, req, res, logIssue).finally(() => {
               if (inflightFetches.get(normUrl) === created) {
                 inflightFetches.delete(normUrl);
               }
@@ -425,16 +595,22 @@ export function registerImageProxyRoutes(api) {
               'Content-Type': outcome.contentType,
               'Cache-Control': 'public, max-age=86400, immutable',
               'Content-Length': outcome.buffer.length,
+              'X-Content-Type-Options': 'nosniff',
             });
             return res.end(outcome.buffer);
+          }
+          if (outcome.status === 'blocked') {
+            res.writeHead(403, { 'Content-Type': 'text/plain', 'X-Content-Type-Options': 'nosniff' });
+            return res.end('redirect not allowed');
           }
           if (outcome.status === 'overflow') {
             return sendSvgFallback(res, 'no-store');
           }
-          return sendSvgFallback(res, 'public, max-age=60');
+          return sendSvgFallback(res, outcome.cacheControl || 'no-store');
         }
-      } catch {
-        sendSvgFallback(res, 'public, max-age=60');
+      } catch (err) {
+        logIssue('handler-error', err);
+        sendSvgFallback(res, 'no-store');
       }
     },
   });

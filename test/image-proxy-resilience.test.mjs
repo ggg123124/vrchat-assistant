@@ -109,13 +109,13 @@ describe('image-proxy resilience', () => {
     assert.equal(fetchCalls, 1);
     assert.equal(first.result().status, 200);
     assert.equal(first.result().headers['Content-Type'], 'image/svg+xml');
-    assert.equal(first.result().headers['Cache-Control'], 'public, max-age=60');
+    assert.equal(first.result().headers['Cache-Control'], 'no-store');
 
     const second = makeRes();
     await handler({ url, destroyed: false, on() {}, off() {} }, second.res);
     assert.equal(fetchCalls, 1);
     assert.equal(second.result().headers['Content-Type'], 'image/svg+xml');
-    assert.equal(second.result().headers['Cache-Control'], 'public, max-age=60');
+    assert.equal(second.result().headers['Cache-Control'], 'no-store');
   });
 
   it('retries at most once on 5xx and caches failure in negative cache', async () => {
@@ -135,7 +135,7 @@ describe('image-proxy resilience', () => {
     await handler({ url, destroyed: false, on() {}, off() {} }, first.res);
     assert.equal(fetchCalls, 2);
     assert.equal(first.result().headers['Content-Type'], 'image/svg+xml');
-    assert.equal(first.result().headers['Cache-Control'], 'public, max-age=60');
+    assert.equal(first.result().headers['Cache-Control'], 'no-store');
 
     const second = makeRes();
     await handler({ url, destroyed: false, on() {}, off() {} }, second.res);
