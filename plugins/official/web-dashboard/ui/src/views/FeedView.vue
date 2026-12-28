@@ -47,7 +47,18 @@ function sourceLabel(s) {
 }
 
 function hideImg(e) {
-  if (e && e.target) e.target.style.display = 'none';
+  const el = e && e.target;
+  if (!el) return;
+  el.style.display = 'none';
+  const pill = typeof el.closest === 'function' ? el.closest('.fv-world-pill') : null;
+  if (pill) pill.classList.add('has-no-thumb');
+}
+
+function worldThumbSrc(u) {
+  const s = String(u || '');
+  if (!s) return '';
+  if (!s.startsWith('/api/dashboard/image-proxy?')) return s;
+  return s.includes('fallback=') ? s : `${s}&fallback=404`;
 }
 
 // Location helpers preserving VRChat private-instance & 404 rules
@@ -883,7 +894,7 @@ onUnmounted(() => {
               <div v-else class="fv-loc-flow">
                 <template v-if="prevLabelOf(x) && (curIsWorld(x) && !destPrivate(x) ? prevLabelOf(x) !== x.worldName : true)">
                   <div class="fv-world-pill is-origin" :class="{ 'has-no-thumb': prevPrivate(x) || !x.previousWorldImageUrl }">
-                    <img v-if="!prevPrivate(x) && x.previousWorldImageUrl" class="fv-world-pill__thumb" :src="x.previousWorldImageUrl" alt="来源世界缩略图" loading="lazy" @error="hideImg" />
+                    <img v-if="!prevPrivate(x) && x.previousWorldImageUrl" class="fv-world-pill__thumb" :src="worldThumbSrc(x.previousWorldImageUrl)" alt="来源世界缩略图" loading="lazy" @error="hideImg" />
                     <div class="fv-world-pill__meta">
                       <span v-if="prevPrivate(x)" class="fv-dim">私人房间</span>
                       <span v-else-if="x.previousWorldId" class="world-link fv-world-pill__name" :title="x.previousWorldName" v-clickable.stop="() => openWorld(x.previousWorldId)">{{ x.previousWorldName }}</span>
@@ -895,7 +906,7 @@ onUnmounted(() => {
                 </template>
 
                 <div class="fv-world-pill" :class="{ 'has-no-thumb': destPrivate(x) || !x.worldImageUrl }">
-                  <img v-if="!destPrivate(x) && x.worldImageUrl" class="fv-world-pill__thumb" :src="x.worldImageUrl" alt="世界缩略图" loading="lazy" @error="hideImg" />
+                  <img v-if="!destPrivate(x) && x.worldImageUrl" class="fv-world-pill__thumb" :src="worldThumbSrc(x.worldImageUrl)" alt="世界缩略图" loading="lazy" @error="hideImg" />
                   <div class="fv-world-pill__meta">
                     <span v-if="destPrivate(x)" class="fv-dim">私人房间</span>
                     <span v-else-if="x.worldName" class="world-link fv-world-pill__name" :title="x.worldName" v-clickable.stop="() => openWorld(x.worldId)">{{ x.worldName }}</span>
@@ -951,7 +962,7 @@ onUnmounted(() => {
             <!-- Online -->
             <template v-else-if="typeOf(x) === 'online'">
               <div class="fv-world-pill" :class="{ 'has-no-thumb': destPrivate(x) || !x.worldImageUrl }">
-                <img v-if="!destPrivate(x) && x.worldImageUrl" class="fv-world-pill__thumb" :src="x.worldImageUrl" alt="世界缩略图" loading="lazy" @error="hideImg" />
+                <img v-if="!destPrivate(x) && x.worldImageUrl" class="fv-world-pill__thumb" :src="worldThumbSrc(x.worldImageUrl)" alt="世界缩略图" loading="lazy" @error="hideImg" />
                 <div class="fv-world-pill__meta">
                   <span class="fv-dim">进入</span>
                   <span v-if="destPrivate(x)" class="fv-dim">私人房间</span>
