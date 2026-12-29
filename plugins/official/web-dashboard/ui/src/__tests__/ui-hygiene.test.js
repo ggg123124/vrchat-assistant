@@ -301,4 +301,27 @@ describe('UI source hygiene', () => {
     expect(styles).toMatch(/\.ui-search-box--sm\s*\{[^}]*max-height\s*:\s*32px\b/);
     expect(styles).toMatch(/\.ui-search-box--md\s*\{[^}]*max-height\s*:\s*38px\b/);
   });
+
+  it('10) RightBar.vue prevents flex-shrink squashing of overflow:hidden friend groups inside .rb-inner', () => {
+    const src = readRaw(join(uiSrc, 'components/RightBar.vue'));
+    const styles = getStyles(src).join('\n');
+    expect(styles).toMatch(/\.rb-inner\s*>\s*\*\s*\{[^}]*flex-shrink\s*:\s*0\b/);
+    expect(styles).toMatch(/\.wg\s*\{[^}]*flex\s*:\s*(?:0\s+0\s+auto|none)\b/);
+  });
+
+  it('11) external target="_blank" dynamic :href links are guarded by a safe URL helper', () => {
+    const hits = [];
+    for (const f of vueFiles) {
+      const tpl = stripComments(getTemplate(readRaw(f)));
+      for (const { attrs } of extractTags(tpl, 'a')) {
+        if (!/target\s*=\s*["']_blank["']/.test(attrs)) continue;
+        const m = attrs.match(/:href\s*=\s*["']([^"']+)["']/);
+        if (!m) continue;
+        if (!/\bsafe(?:HttpUrl|Href|Preview\w*)\b/.test(m[1])) {
+          hits.push(`${rel(f)}: :href="${m[1]}"`);
+        }
+      }
+    }
+    expect(hits).toEqual([]);
+  });
 });

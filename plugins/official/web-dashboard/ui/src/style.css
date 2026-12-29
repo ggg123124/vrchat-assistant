@@ -229,6 +229,7 @@ button:focus-visible, a[href]:focus-visible, [role="button"]:focus-visible, [tab
   transition: width 0.16s ease;
 }
 .nav-rail.collapsed { width: var(--rail-mini-w); }
+.nav-rail > * { flex-shrink: 0; }
 .nav-item {
   display: flex;
   align-items: center;
@@ -289,9 +290,10 @@ button:focus-visible, a[href]:focus-visible, [role="button"]:focus-visible, [tab
 .right-rail {
   width: var(--rightbar-w);
   flex: none;
+  min-height: 0;
   background: var(--surface);
   border-left: 1px solid var(--border);
-  overflow-y: auto;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -353,12 +355,15 @@ button:focus-visible, a[href]:focus-visible, [role="button"]:focus-visible, [tab
   .nav-rail { display: none; }
   .main-container { padding: 12px 12px 24px; }
   .app-footer {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
     height: auto;
-    min-height: var(--footer-h);
-    padding: 6px 12px calc(62px + env(safe-area-inset-bottom, 0px));
-    gap: 4px 12px;
+    min-height: 28px;
+    padding: 5px 10px calc(61px + env(safe-area-inset-bottom, 0px));
+    gap: 10px;
   }
+  .app-footer::-webkit-scrollbar { display: none; }
   .footer-brand { display: none; }
   .mobile-tabbar {
     position: fixed;
@@ -406,6 +411,9 @@ button:focus-visible, a[href]:focus-visible, [role="button"]:focus-visible, [tab
 .ui-grid-cards > .ui-card { content-visibility: auto; contain-intrinsic-size: auto 76px; }
 .ui-grid-media { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
 .ui-grid-media > .ui-card { content-visibility: auto; contain-intrinsic-size: auto 220px; }
+@media (max-width: 860px) {
+  .ui-grid-media > .ui-card { content-visibility: visible; contain-intrinsic-size: none; }
+}
 .ui-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
 .ui-table { width: 100%; border-collapse: collapse; font-size: 12.5px; text-align: left; }
 .ui-table th {

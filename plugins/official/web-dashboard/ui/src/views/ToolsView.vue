@@ -2,7 +2,7 @@
 import { ref, computed, onMounted } from 'vue';
 import { get } from '../api.js';
 import { fmtMin } from '../utils.js';
-import { store, load, setView, openUser, openWorld, openAvatar, openGroup, openInstance } from '../store.js';
+import { store, load, setView, openUser, openWorld, openAvatar, openGroup, openInstance, syncRightGroups } from '../store.js';
 import { toast } from '../toast.js';
 import { cleanList } from '../utils/listShapes.js';
 import UiPageHeader from '../components/ui/UiPageHeader.vue';
@@ -79,9 +79,12 @@ async function syncNow() {
   syncing.value = true;
   try {
     const f = await get('/api/dashboard/friends?limit=1000');
+    if (f && (f.error || f.ok === false)) throw new Error(f.error || '同步失败');
     if (f && Array.isArray(f.friends)) {
-      store.friends = f.friends;
-      toast(`已同步好友列表（${f.friends.length} 人）`, 'success');
+      const cleaned = cleanList(f.friends);
+      store.friends = cleaned;
+      syncRightGroups();
+      toast(`已同步好友列表（${cleaned.length} 人）`, 'success');
     } else {
       throw new Error('响应格式异常');
     }
@@ -117,7 +120,11 @@ async function loadTopWorlds() {
     const rwOk = rwRes.status === 'fulfilled' && rwRes.value && Array.isArray(rwRes.value.worlds);
     const wrOk = wrRes.status === 'fulfilled' && wrRes.value && !wrRes.value.error;
     if (!wrOk && !rwOk) {
-      const reason = (wrRes.reason && wrRes.reason.message) || (rwRes.reason && rwRes.reason.message) || '接口请求失败';
+      const reason = (wrRes.reason && wrRes.reason.message)
+        || (wrRes.value && wrRes.value.error)
+        || (rwRes.reason && rwRes.reason.message)
+        || (rwRes.value && rwRes.value.error)
+        || '接口请求失败';
       throw new Error(String(reason));
     }
     const thumbMap = new Map();

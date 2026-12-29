@@ -1,7 +1,7 @@
 <script setup>
-import { ref, computed, onMounted, onUnmounted } from 'vue';
+import { ref, computed, onMounted, onActivated, onDeactivated, onUnmounted } from 'vue';
 import { get, post } from '../api.js';
-import { time, date, trustColor, notificationTypeLabels } from '../utils.js';
+import { time, date, trustColor, notificationTypeLabels, safeHttpUrl } from '../utils.js';
 import { store, openUser, openGroup, openWorld, loadNotifCount } from '../store.js';
 import { toast } from '../toast.js';
 import { usePersistedRef } from '../composables/usePersistedRef.js';
@@ -47,6 +47,7 @@ function isMsgExpanded(x) { return msgExpanded.value.has(x.id || x.eventId); }
 
 // 通知图片（封面 / 活动图）页内放大预览
 const previewImg = ref('');
+const safePreviewImg = computed(() => safeHttpUrl(previewImg.value, { allowProxy: true }));
 function openImage(src) { if (src) previewImg.value = src; }
 function closePreview() { previewImg.value = ''; }
 function onWinKey(e) { if (e.key === 'Escape' && previewImg.value) closePreview(); }
@@ -71,14 +72,15 @@ const KINDS = [
 
 function kindOf(x) {
   const t = String(x.type || x.notificationType || '').toLowerCase();
-  if (t.includes('friendrequest')) return 'friendRequest';
+  if (t === 'friendrequest') return 'friendRequest';
+  if (t === 'friendrequestresponse' || t === 'requestinviteresponse' || t.endsWith('response')) return 'other';
   // 群组类型必须排在邀请判断之前："groupinvite" 包含 "invite"，
   // 否则会被判成房间邀请而打到房间邀请端点。
   if (t.startsWith('group')) {
     return t === 'groupinvite' ? 'groupInvite' : 'group';
   }
-  if (t === 'invite' || t.includes('invite')) return 'invite';
-  if (t === 'requestinvite' || t.includes('requestinvite')) return 'requestInvite';
+  if (t === 'invite') return 'invite';
+  if (t === 'requestinvite') return 'requestInvite';
   if (t === 'message' || t === 'privatemessage') return 'message';
   return 'other';
 }
@@ -229,7 +231,7 @@ async function markAllSeen() {
   seeingAll.value = true;
   try {
     const r = await post('/api/dashboard/notifications/see-all');
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast(`已标记 ${r.seen || 0} 条为已读`, r.seen ? 'success' : 'info');
     await load();
   } catch (e) {
@@ -244,6 +246,7 @@ async function load() {
   loading.value = true;
   try {
     const r = await get('/api/dashboard/notifications?limit=60');
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '加载失败');
     current.value = cleanList((r && r.notifications) || []);
     history.value = cleanList((r && r.history) || []);
     loadErr.value = '';
@@ -288,7 +291,7 @@ async function act(x, action) {
       payload = { action, notificationId: x.id };
     }
     const r = await post(url, payload);
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     const okText = {
       accept: isGroupInvite ? '已加入群组' : (isInvite ? '已接受邀请' : '已接受好友申请'),
       decline: isGroupInvite ? '已忽略群组邀请' : (isInvite ? '已拒绝邀请' : '已拒绝'),
@@ -317,15 +320,32 @@ function declineLabel(x) {
 }
 
 let timer = null;
+let deactivated = false;
+function startActive() {
+  if (!timer) timer = setInterval(load, 60_000);
+  window.addEventListener('keydown', onWinKey);
+}
+function stopActive() {
+  clearInterval(timer);
+  timer = null;
+  window.removeEventListener('keydown', onWinKey);
+}
 onMounted(() => {
   load();
-  timer = setInterval(load, 60_000);
-  window.addEventListener('keydown', onWinKey);
+  startActive();
 });
-onUnmounted(() => {
-  clearInterval(timer);
-  window.removeEventListener('keydown', onWinKey);
+onActivated(() => {
+  startActive();
+  if (deactivated) {
+    deactivated = false;
+    load();
+  }
 });
+onDeactivated(() => {
+  deactivated = true;
+  stopActive();
+});
+onUnmounted(stopActive);
 </script>
 
 <template>
@@ -400,11 +420,17 @@ onUnmounted(() => {
             <div class="nt-body">
               <div class="nt-top">
                 <strong
-                  class="nt-name"
-                  :class="{ 'nt-link': x.senderUserId?.startsWith('usr_') || x.notiGroupId || x.groupId, 'clickable-name': hasTarget(x) }"
+                  v-if="hasTarget(x)"
+                  class="nt-name nt-link clickable-name"
                   :style="{ color: senderTrust(x) }"
                   :title="titleOf(x, sec.hist)"
-                  v-clickable="(e) => openNotificationTarget(x)"
+                  v-clickable="() => openNotificationTarget(x)"
+                >{{ titleOf(x, sec.hist) }}</strong>
+                <strong
+                  v-else
+                  class="nt-name"
+                  :style="{ color: senderTrust(x) }"
+                  :title="titleOf(x, sec.hist)"
                 >{{ titleOf(x, sec.hist) }}</strong>
                 <UiBadge :tone="typeTone(x)" :icon="typeIcon(x)">{{ typeLabel(x) }}</UiBadge>
                 <span class="nt-time t-mono t-num" :title="date(timeOf(x))">{{ time(timeOf(x)) }}<small>{{ date(timeOf(x)) }}</small></span>
@@ -417,13 +443,20 @@ onUnmounted(() => {
               >{{ msgOf(x, sec.hist) }}</div>
 
               <div
-                v-if="worldPreviewOf(x)"
+                v-if="worldPreviewOf(x) && String(x.worldId || '').startsWith('wrld_')"
                 class="nt-world"
                 :title="worldPreviewOf(x).name ? '查看世界：' + worldPreviewOf(x).name : '查看世界'"
                 v-clickable="() => openWorldOf(x)"
               >
                 <UiAvatar :src="worldPreviewOf(x).cover" :name="worldPreviewOf(x).name || '世界'" shape="rounded" size="lg" />
                 <span class="world-link">{{ worldPreviewOf(x).name || '未知世界' }}</span>
+              </div>
+              <div
+                v-else-if="worldPreviewOf(x)"
+                class="nt-world nt-world--static"
+              >
+                <UiAvatar :src="worldPreviewOf(x).cover" :name="worldPreviewOf(x).name || '世界'" shape="rounded" size="lg" />
+                <span>{{ worldPreviewOf(x).name || '未知世界' }}</span>
               </div>
 
               <img
@@ -486,7 +519,7 @@ onUnmounted(() => {
         @error="(e) => { e.target.alt = '图片加载失败（链接可能已过期）'; }"
       />
       <UiButton class="nt-preview__close" icon="pi-times" aria-label="关闭预览" title="关闭预览" @click="closePreview" />
-      <a class="nt-preview__open" :href="previewImg" target="_blank" rel="noopener noreferrer">新标签打开</a>
+      <a v-if="safePreviewImg" class="nt-preview__open" :href="safePreviewImg" target="_blank" rel="noopener noreferrer">新标签打开</a>
     </div>
   </div>
 </template>
@@ -512,6 +545,8 @@ onUnmounted(() => {
 
 .nt-world { display: inline-flex; align-items: center; gap: 10px; align-self: flex-start; max-width: 100%; padding: 6px 10px 6px 6px; background: var(--surface-2); border: 1px solid var(--border-soft); border-radius: var(--r-md); cursor: pointer; }
 .nt-world:hover { border-color: var(--accent); }
+.nt-world--static { cursor: default; }
+.nt-world--static:hover { border-color: var(--border-soft); }
 .nt-world .world-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .nt-img { display: block; max-width: 100%; max-height: 220px; align-self: flex-start; object-fit: contain; border-radius: var(--r-md); border: 1px solid var(--border-soft); cursor: zoom-in; }

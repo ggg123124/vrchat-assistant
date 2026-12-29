@@ -100,7 +100,9 @@ test('左端：未知纯值形态没有中文标签 ⇒ 返回空（前端据此
 });
 
 // isPrivateInstance：位置行左右两端共用的唯一判据（2026-10-18 复审 💡1 要求删掉恒假的 'invite' 分支）
-test('isPrivateInstance：private 与 invite+ 命中，public / 特殊值 / 空不命中', () => {
+test('isPrivateInstance：纯值 private、~private(usr) 与 invite+ 命中，public / 其它特殊值 / 空不命中', () => {
+  assert.equal(isPrivateInstance('private'), true, '纯值 private 也是私人房');
+  assert.equal(isPrivateInstance('PRIVATE'), true, '大小写不敏感');
   assert.equal(isPrivateInstance(PRIVATE_LOC), true, '~private(usr) 是私人房');
   assert.equal(isPrivateInstance(INVITE_PLUS_LOC), true, 'private + canRequestInvite = invite+，同属私人房');
   assert.equal(isPrivateInstance(PUBLIC_LOC), false, '公开实例不是私人房（否则左端会把它写成「私人房间」）');

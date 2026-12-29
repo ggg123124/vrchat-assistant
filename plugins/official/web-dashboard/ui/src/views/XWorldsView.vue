@@ -1,5 +1,5 @@
 <script setup>
-import { ref, onMounted, computed, onUnmounted } from 'vue';
+import { ref, onMounted, computed, onDeactivated, onUnmounted } from 'vue';
 import { get, post } from '../api.js';
 import { date, reltime } from '../utils.js';
 import { openWorld } from '../store.js';
@@ -26,7 +26,7 @@ async function load() {
   try {
     const r = await get('/api/dashboard/x-worlds?limit=200');
     data.value = r;
-    loadErr.value = r && r.error ? String(r.error) : '';
+    loadErr.value = r && (r.error || r.ok === false) ? String(r.error || '加载失败') : '';
   } catch (e) {
     loadErr.value = String((e && e.message) || e);
     toast('加载 X 推荐失败：' + loadErr.value, 'error');
@@ -110,7 +110,7 @@ async function addCreator() {
   addingCreator.value = true;
   try {
     const r = await post('/api/dashboard/x-creators', { screen_name: screen });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast('已添加 @' + screen + '，点「立即抓取」获取其推荐世界', 'success');
     newCreator.value = '';
     await load();
@@ -126,7 +126,7 @@ async function scanCreators() {
   scanning.value = true;
   try {
     const r = await post('/api/dashboard/x-creators/scan');
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast('已触发抓取（后台执行，可能需要几分钟，稍后刷新列表）', 'info');
     scanTimer = setTimeout(async () => { await load(); scanning.value = false; }, 8000);
   } catch (e) {
@@ -135,7 +135,17 @@ async function scanCreators() {
   }
 }
 
-onUnmounted(() => clearTimeout(scanTimer));
+function clearScanTimer() {
+  if (scanTimer) {
+    clearTimeout(scanTimer);
+    scanTimer = null;
+  }
+}
+onDeactivated(() => {
+  clearScanTimer();
+  scanning.value = false;
+});
+onUnmounted(clearScanTimer);
 
 async function removeCreator(c) {
   const screen = c.screen_name || '';
@@ -145,7 +155,7 @@ async function removeCreator(c) {
   removing.value = screen;
   try {
     const r = await post('/api/dashboard/x-creators/remove', { screen_name: screen });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     toast('已移除 @' + screen, 'success');
     if (creatorSel.value === normHandle(screen)) creatorSel.value = 'all';
     await load();

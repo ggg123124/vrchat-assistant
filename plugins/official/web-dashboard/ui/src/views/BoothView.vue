@@ -1,6 +1,7 @@
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue';
+import { ref, computed, watch, onMounted, onDeactivated, onUnmounted } from 'vue';
 import { get } from '../api.js';
+import { safeHttpUrl } from '../utils.js';
 import { toast } from '../toast.js';
 import { copyText, rememberFocusForModal, restoreFocusAfterModal } from '../store.js';
 import { usePersistedRef } from '../composables/usePersistedRef.js';
@@ -23,7 +24,7 @@ const loading = ref(false);
 const loadErr = ref('');
 const detail = ref(null);            // 当前查看的详情
 const detailOpen = ref(false);
-const detailLoading = ref(false);
+const detailLoadingId = ref('');
 const sortBy = ref('rel');           // rel | wish | price
 // 最近搜索（本地持久化，服务端 booth-searches 历史合并进来）
 const recent = usePersistedRef('bh_recent', [], { json: true });
@@ -112,6 +113,7 @@ watch(q, (v) => {
   if (v.trim() === lastQuery) return;
   timer = setTimeout(search, 600);
 });
+onDeactivated(() => clearTimeout(timer));
 onUnmounted(() => clearTimeout(timer));
 
 // 最近搜索（服务端 get_booth_searches 历史合并，失败保留本地）
@@ -185,21 +187,22 @@ function returnFocus() {
 async function openDetail(item) {
   const id = item && item.id;
   if (!id) return;
-  const rec = detailGuard.begin(String(id));
-  // 记住打开前的焦点，关闭详情后归还（@after-hide），键盘用户不会掉到 body。
-  rememberFocusForModal();
-  detailLoading.value = true;
+  const idStr = String(id);
+  const rec = detailGuard.begin(idStr);
+  detailLoadingId.value = idStr;
   detail.value = null;
   try {
-    const r = await get('/api/dashboard/booth-item?itemId=' + encodeURIComponent(id));
+    const r = await get('/api/dashboard/booth-item?itemId=' + encodeURIComponent(idStr));
     if (!detailGuard.isCurrent(rec)) return;
     if (r && r.error) throw new Error(r.error);
     detail.value = r;
+    // 记住打开前的焦点，仅在弹窗真正要打开前压栈，关闭后归还（@after-hide）。
+    rememberFocusForModal();
     detailOpen.value = true;
   } catch (e) {
     if (detailGuard.isCurrent(rec)) toast('加载详情失败：' + ((e && e.message) || e), 'error');
   } finally {
-    if (detailGuard.isCurrent(rec)) detailLoading.value = false;
+    if (detailGuard.isCurrent(rec)) detailLoadingId.value = '';
   }
 }
 
@@ -216,7 +219,8 @@ const detailFacts = computed(() => {
   if (d.price) facts.push({ label: '价格', value: d.price });
   if (d.wishlistCount != null) facts.push({ label: '收藏热度', value: fmtWish(d.wishlistCount) });
   if (shop) facts.push({ label: '店铺', value: shop, linkText: shop, action: 'shop' });
-  if (d.shopUrl) facts.push({ label: '店铺主页', value: d.shopUrl, href: d.shopUrl, linkText: '打开店铺主页' });
+  const safeShopUrl = safeHttpUrl(d.shopUrl);
+  if (safeShopUrl) facts.push({ label: '店铺主页', value: safeShopUrl, href: safeShopUrl, linkText: '打开店铺主页' });
   if (d.isSoldOut != null) facts.push({ label: '状态', value: d.isSoldOut ? '已售罄' : '在售' });
   return facts;
 });
@@ -302,7 +306,12 @@ onMounted(loadRecent);
       />
     </template>
     <UiStatePanel
-      v-if="tab === 'search' && !loadErr && !results"
+      v-if="tab === 'search' && loading && !results"
+      state="loading"
+      title="正在搜索 BOOTH 素材…"
+    />
+    <UiStatePanel
+      v-else-if="tab === 'search' && !loadErr && !results"
       state="empty"
       icon="pi-shopping-bag"
       title="输入关键词搜索 BOOTH 素材"
@@ -310,7 +319,7 @@ onMounted(loadRecent);
     />
     <UiStatePanel v-else-if="tab === 'search' && !loadErr && results && !results.length" state="empty" title="无匹配素材" description="试试其他关键词" />
 
-    <div v-if="activeItems.length && !(tab === 'search' && !results)" class="ui-grid-media">
+    <div v-if="activeItems.length && !(tab === 'search' && !results)" class="ui-grid-media bh-grid">
       <div v-for="it in activeItems" :key="it.id" class="ui-card ui-card-interactive bh-card">
         <div class="bh-cover" v-clickable="() => openDetail(it)" :title="'查看详情：' + it.name">
           <img v-if="it.imageUrl" :src="it.imageUrl" class="bh-img" :alt="it.name || '素材封面'" loading="lazy" @error="hideImg" />
@@ -335,8 +344,8 @@ onMounted(loadRecent);
               :aria-label="(isFav(it.id) ? '取消收藏 ' : '收藏 ') + it.name"
               @click="toggleFav(it)"
             />
-            <UiButton size="xs" variant="ghost" icon="pi-info-circle" :aria-label="'详情 ' + it.name" :loading="detailLoading" @click="openDetail(it)">详情</UiButton>
-            <a v-if="it.url" class="world-link bh-open" :href="it.url" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 打开</a>
+            <UiButton size="xs" variant="ghost" icon="pi-info-circle" :aria-label="'详情 ' + it.name" :loading="detailLoadingId === String(it.id)" @click="openDetail(it)">详情</UiButton>
+            <a v-if="safeHttpUrl(it.url)" class="world-link bh-open" :href="safeHttpUrl(it.url)" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 打开</a>
           </div>
         </div>
       </div>
@@ -352,7 +361,7 @@ onMounted(loadRecent);
       @hide="detail = null"
       @after-hide="returnFocus()"
     >
-      <UiStatePanel v-if="detailLoading" state="loading" compact title="正在加载详情" />
+      <UiStatePanel v-if="!detail && detailLoadingId" state="loading" compact title="正在加载详情" />
       <div v-else-if="detail" class="bh-detail">
         <div class="bh-dfav">
           <UiButton
@@ -368,7 +377,7 @@ onMounted(loadRecent);
           <UiChipGroup :model-value="''" :options="detailTags" aria-label="素材标签（点击搜索）" @update:model-value="searchTag" />
         </div>
         <p v-if="detail.description" class="bh-desc">{{ detail.description }}</p>
-        <a v-if="detail.url" class="world-link bh-openbig" :href="detail.url" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 在 BOOTH 打开</a>
+        <a v-if="safeHttpUrl(detail.url)" class="world-link bh-openbig" :href="safeHttpUrl(detail.url)" target="_blank" rel="noopener noreferrer"><i class="pi pi-external-link" aria-hidden="true"></i> 在 BOOTH 打开</a>
       </div>
     </Dialog>
   </div>
@@ -407,5 +416,10 @@ onMounted(loadRecent);
 @media (max-width: 899px) {
   .bh-search { flex: 1 1 180px; max-width: none; }
   .bh-rchip { padding: 4px 12px; font-size: 12px; min-height: 32px; }
+}
+@media (max-width: 860px) {
+  .bh-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .bh-img { aspect-ratio: 4 / 3; max-height: 200px; }
+  .bh-acts { flex-wrap: wrap; }
 }
 </style>

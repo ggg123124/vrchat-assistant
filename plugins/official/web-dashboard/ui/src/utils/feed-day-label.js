@@ -13,10 +13,12 @@
  * 才能既保证一次渲染内一致、又能测住这个跳变。
  */
 
+import { parseTs } from '../utils.js';
+
 /** @param {string|number|Date|null|undefined} iso 行时间戳 @param {number} nowMs 「现在」 @returns {string} */
 export function daySepLabel(iso, nowMs = Date.now()) {
   if (!iso) return '';
-  const d = new Date(iso);
+  const d = parseTs(iso);
   if (Number.isNaN(d.getTime())) return '';
   const today = new Date(nowMs);
   const yest = new Date(today.getTime() - 86400000);

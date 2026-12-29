@@ -94,6 +94,7 @@ function onKeydown(e, idx) {
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   flex: none;
+  align-self: flex-start;
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;

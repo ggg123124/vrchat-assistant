@@ -632,11 +632,13 @@ const moreActive = computed(() => store.navOpen || !mobileTabs.some((m) => m.vie
 .load-error-banner span { flex: 1; min-width: 0; }
 .app-shell .to-top {
   position: fixed;
-  right: 20px;
+  right: calc(var(--rightbar-w) + 20px);
   bottom: 44px;
   z-index: 50;
   width: 38px;
   height: 38px;
+  min-height: 38px;
+  max-height: none;
   padding: 0;
   border-radius: 50%;
   box-shadow: 0 4px 14px var(--shadow-soft);
@@ -650,12 +652,16 @@ const moreActive = computed(() => store.navOpen || !mobileTabs.some((m) => m.vie
 
 @media (max-width: 1280px) {
   .app-header .hdr-rb-btn { display: inline-flex; }
+  .app-shell .to-top { right: 20px; }
 }
 @media (max-width: 1100px) {
   .hdr-telemetry { display: none; }
 }
 @media (max-width: 860px) {
   .crumb, .hdr-search-text, .hdr-kbd { display: none; }
-  .app-shell .to-top { right: 12px; bottom: 76px; width: 44px; height: 44px; }
+  .app-shell .to-top { right: 12px; bottom: calc(92px + env(safe-area-inset-bottom, 0px)); width: 44px; height: 44px; min-height: 44px; max-height: none; }
+}
+@media (max-width: 520px) {
+  .app-header .brand { display: none; }
 }
 </style>

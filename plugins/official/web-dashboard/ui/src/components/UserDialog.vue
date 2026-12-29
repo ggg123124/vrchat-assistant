@@ -5,7 +5,7 @@ import { ref, computed, watch } from 'vue';
 import { createSeqGuard } from '../utils/seq-guard.js';
 import { store, closeUser, openWorld, openGroup, copyText, openPreview, toggleWatch } from '../store.js';
 import { get, post } from '../api.js';
-import { trustColor, trustName, locLabelFull, statusLabels, fmtMin, time, date, platformLabel } from '../utils.js';
+import { trustColor, trustName, locLabelFull, parseLoc, parseTs, statusLabels, fmtMin, time, date, platformLabel } from '../utils.js';
 import { toast } from '../toast.js';
 import { confirm } from '../confirm.js';
 import { STATUS_COLORS } from '../composables/useFriendGroups.js';
@@ -114,12 +114,12 @@ async function onToggleTracked() {
   try {
     if (isTrackedUser.value) {
       const r = await post('/api/dashboard/tracked/remove', { userId: user.value.userId });
-      if (r && r.error) throw new Error(r.error);
+      if (!r || r.error || r.ok === false || r.success === false) throw new Error((r && r.error) || '操作失败');
       store.trackedIds = new Set([...store.trackedIds].filter((x) => x !== user.value.userId));
       toast('已移除追踪', 'success');
     } else {
       const r = await post('/api/dashboard/tracked', { userId: user.value.userId, displayName: user.value.displayName || '' });
-      if (r && r.error) throw new Error(r.error);
+      if (!r || r.error || r.ok === false || r.success === false) throw new Error((r && r.error) || '操作失败');
       store.trackedIds = new Set([...store.trackedIds, user.value.userId]);
       toast('已添加追踪，正在拉取资料…', 'success');
     }
@@ -167,15 +167,16 @@ async function saveNickname() {
   const name = nickDraft.value.trim();
   try {
     const r = await post('/api/dashboard/nickname', { userId: uid, displayName: displayName.value, nickname: name });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '保存失败');
     const next = { ...store.nicknameMap };
     if (name) next[uid] = name;
     else delete next[uid];
     store.nicknameMap = next;
+    if (user.value.userId !== uid) return;
     nickDraft.value = name;
     toast(name ? '昵称已保存' : '昵称已清除', 'success');
   } catch (e) {
-    toast('昵称保存失败：' + (e.message || e), 'error');
+    if (user.value.userId === uid) toast('昵称保存失败：' + (e.message || e), 'error');
   } finally {
     nickSaving.value = false;
   }
@@ -186,18 +187,21 @@ const memoDraft = ref('');
 const memoSaving = ref(false);
 watch(() => profile.value && profile.value.trackedMemo, (v) => { memoDraft.value = v || ''; }, { immediate: true });
 async function saveMemo() {
-  if (memoSaving.value) return;
+  if (memoSaving.value || !user.value.userId) return;
   memoSaving.value = true;
+  const uid = user.value.userId;
+  const memo = memoDraft.value;
   try {
-    const r = await post('/api/dashboard/tracked/memo', { userId: user.value.userId, memo: memoDraft.value });
-    if (r && r.ok === false) throw new Error(r.error || '保存失败');
+    const r = await post('/api/dashboard/tracked/memo', { userId: uid, memo });
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '保存失败');
+    if (user.value.userId !== uid) return;
     // The server answers { ok: true, updated: false } when the row was removed concurrently.
     // Judge by `updated`, otherwise a silent no-op would be reported as saved.
     if (r.updated === false) { toast('该用户已不在追踪列表，备注未生效', 'info'); return; }
-    if (profile.value) profile.value.trackedMemo = memoDraft.value;
+    if (profile.value) profile.value.trackedMemo = memo;
     toast('备注已保存', 'success');
   } catch (e) {
-    toast('备注保存失败：' + (e.message || e), 'error');
+    if (user.value.userId === uid) toast('备注保存失败：' + (e.message || e), 'error');
   } finally {
     memoSaving.value = false;
   }
@@ -213,7 +217,12 @@ const statusDotColor = computed(() => STATUS_COLORS[statusValue.value] || 'var(-
 const isOnline = computed(() => !!pLocal.value.isOnline || pUser.value.state === 'online');
 const location = computed(() => pLocal.value.location || pUser.value.location || '');
 const instanceName = computed(() => ((isOnline.value && location.value && location.value.includes(':')) ? locLabelFull(location.value) : ''));
-const currentWorldId = computed(() => user.value.worldId || String(location.value || '').split(':')[0] || '');
+const currentWorldId = computed(() => {
+  const uw = String(user.value.worldId || '');
+  if (uw.startsWith('wrld_')) return uw;
+  const p = parseLoc(location.value);
+  return (p && p.worldId && p.worldId.startsWith('wrld_')) ? p.worldId : '';
+});
 const bio = computed(() => pUser.value.bio || pLocal.value.bio || '');
 const onlineFriends = computed(() => pStats.value.onlineFriends || 0);
 
@@ -227,7 +236,9 @@ function fmtDur(ms) {
 }
 function ago(iso) {
   if (!iso) return '-';
-  const diff = Date.now() - new Date(iso).getTime();
+  const ts = parseTs(iso).getTime();
+  if (!Number.isFinite(ts)) return '-';
+  const diff = Date.now() - ts;
   if (diff < 60000) return '刚刚';
   if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟`;
   if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时`;
@@ -350,6 +361,7 @@ async function loadEvents() {
   try {
     const d = await get(`/api/dashboard/friend-events?userId=${encodeURIComponent(rec.key)}&limit=20`);
     if (!eventsGuard.isCurrent(rec) || user.value.userId !== rec.key) return;
+    if (d && d.error) { eventsError.value = String(d.error); return; }
     events.value = (d && d.events) || [];
   } catch (e) {
     if (!eventsGuard.isCurrent(rec) || user.value.userId !== rec.key) return;
@@ -366,8 +378,8 @@ async function openJoin() {
   try {
     const d = await post('/api/dashboard/invite-request', { userId: user.value.userId });
     toast(
-      d.ok ? '已发送加入请求' : ('发送请求失败：' + (d.error || '后端未返回原因') + '（可稍后重试；若持续失败，检查登录态或对方是否接收邀请）'),
-      d.ok ? 'success' : 'error',
+      d && d.ok ? '已发送加入请求' : ('发送请求失败：' + ((d && d.error) || '后端未返回原因') + '（可稍后重试；若持续失败，检查登录态或对方是否接收邀请）'),
+      d && d.ok ? 'success' : 'error',
     );
   } catch (e) {
     toast('发送请求失败：' + (e.message || e), 'error');
@@ -413,7 +425,7 @@ const rawJson = computed(() => {
         <UiAvatar :src="avatarUrl" :name="displayName" size="xl" />
         <div class="ud-hero__main">
           <div class="ud-hero__name">
-            <b :id="'ud-title-' + titleKey" class="ud-hero__title" :title="displayName" :style="{ color: trustColor(trustLevel) }">{{ displayName }}</b>
+            <b :id="'ud-title-' + titleKey" class="ud-hero__title" :title="displayName" :style="{ color: trustColor(trustNameText || trustLevel) }">{{ displayName }}</b>
             <TrustBadge v-if="trustNameText" :level="trustNameText" />
             <UiBadge v-if="onlineFriends" icon="pi-users" title="在线好友数">{{ onlineFriends }}</UiBadge>
             <i v-if="loading" class="pi pi-spin pi-spinner ud-hero__spin" role="status" aria-label="资料加载中"></i>

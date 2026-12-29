@@ -7,6 +7,7 @@ import { get, post } from '../api.js';
 import { toast } from '../toast.js';
 import { confirm } from '../confirm.js';
 import { readPref, setPref } from '../theme.js';
+import { isWebOnline } from '../utils.js';
 import { store, enableNotifications, disableNotifications, clearDashCache } from '../store.js';
 import UiPageHeader from '../components/ui/UiPageHeader.vue';
 import UiButton from '../components/ui/UiButton.vue';
@@ -79,9 +80,12 @@ const unknownPlaceholders = computed(() => {
 });
 
 const previewText = computed(() => {
-  const total = onlineNow.value ?? 12;
-  const web = 0;
-  const game = total;
+  const friendsList = Array.isArray(store.friends) ? store.friends : [];
+  const hasFriends = friendsList.length > 0;
+  const onlineFriends = friendsList.filter((f) => f && f.isOnline);
+  const total = onlineNow.value ?? (hasFriends ? onlineFriends.length : 12);
+  const web = hasFriends ? onlineFriends.filter((f) => isWebOnline(f)).length : 0;
+  const game = Math.max(0, total - web);
   let rendered = (template.value || '').trim() || '在线 {total} 人';
   for (const [k, v] of [
     ['{总在线}', total],
@@ -141,9 +145,11 @@ async function save() {
     toast('分隔符为空，将使用默认值「 · 」', 'warn');
   }
   saving.value = true;
+  let savedOk = false;
   try {
     const r = await post('/api/dashboard/dynamic-status', { enabled: enabled.value, mode: mode.value, template: tpl, separator: separator.value });
-    if (r && r.error) throw new Error(r.error);
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
+    savedOk = true;
     const sr = (r && r.syncResult) || {};
     if (sr.action === 'synced') {
       toast(`已保存并同步状态：${sr.statusDescription}`, 'success');
@@ -159,7 +165,7 @@ async function save() {
     toast('保存失败：' + ((e && e.message) || e), 'error');
   } finally {
     saving.value = false;
-    await load();
+    if (savedOk) await load();
   }
 }
 
@@ -182,7 +188,7 @@ async function toggleNotify(ev) {
   }
 }
 
-// Local UI cache reset: removes vrc.* keys except the theme preference
+// Local UI cache reset: removes all app keys except theme preferences
 async function resetLocalCache() {
   const ok = await confirm({
     message: '将清除本机保存的面板缓存（不影响主题偏好与服务器数据），下次打开会重新拉取。是否继续？',
@@ -191,12 +197,16 @@ async function resetLocalCache() {
   });
   if (!ok) return;
   try {
+    const APP_PREFIXES = ['vrc.', 'vrc-', 'lv_', 'nt_', 'fv_', 'ws_', 'bh_', 'sv_', 'ga_'];
+    const THEME_KEYS = new Set(['vrc.theme', 'vrc-theme']);
     const keys = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && k.startsWith('vrc.') && k !== 'vrc.theme') keys.push(k);
+      if (!k || THEME_KEYS.has(k)) continue;
+      if (k === 'vrc_notify' || APP_PREFIXES.some((p) => k.startsWith(p))) keys.push(k);
     }
     for (const k of keys) localStorage.removeItem(k);
+    if (keys.includes('vrc_notify')) disableNotifications();
     clearDashCache();
     toast(`已清除 ${keys.length} 项本地缓存`, 'success');
   } catch (e) {

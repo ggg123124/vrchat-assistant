@@ -66,9 +66,10 @@ async function loadState() {
   const rec = stateGuard.begin(avatarId.value);
   stateError.value = '';
   try {
-    const r = await get('/api/dashboard/avatars?limit=40');
+    const r = await get('/api/dashboard/avatars?limit=100');
     if (!stateGuard.isCurrent(rec) || avatarId.value !== rec.key) return;
-    const favs = (r && r.favoriteAvatars) || [];
+    if (!r || r.error) throw new Error((r && r.error) || '收藏状态接口无响应');
+    const favs = r.favoriteAvatars || [];
     isFav.value = favs.some((f) => (f.avatarId || f.id) === rec.key);
     if (r && r.current && r.current.avatarId) currentId.value = r.current.avatarId;
   } catch (e) {
@@ -93,7 +94,7 @@ async function selectAvatar() {
   const name = (data.value && data.value.name) || id;
   try {
     const r = await post('/api/dashboard/avatar/select', { avatarId: id });
-    if (r && (r.error || r.ok === false)) throw new Error(r.error || '服务端未确认');
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     currentId.value = id;
     toast('已切换当前模型：' + name, 'success');
   } catch (e) {
@@ -112,7 +113,7 @@ async function toggleFavorite() {
   try {
     if (fav && !await confirm({ message: '确认取消收藏该模型？不可恢复。', header: '取消收藏', acceptLabel: '取消收藏' })) return;
     const r = await post('/api/dashboard/avatar/favorite', { avatarId: id, favorite: !fav });
-    if (r && (r.error || r.ok === false)) throw new Error(r.error || '服务端未确认');
+    if (!r || r.error || r.ok === false) throw new Error((r && r.error) || '服务端未确认');
     if (avatarId.value === id) isFav.value = !fav;
     toast(fav ? '已取消收藏' : '已收藏', 'success');
   } catch (e) {
@@ -124,7 +125,8 @@ async function toggleFavorite() {
 
 // Open the VRChat web page of the avatar.
 function openVrcPage() {
-  window.open(`https://vrchat.com/home/avatar/${avatarId.value}`, '_blank', 'noopener');
+  if (!avatarId.value) return;
+  window.open(`https://vrchat.com/home/avatar/${encodeURIComponent(avatarId.value)}`, '_blank', 'noopener');
 }
 
 function copyId() {

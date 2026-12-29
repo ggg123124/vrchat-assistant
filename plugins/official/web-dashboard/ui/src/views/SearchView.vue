@@ -1,6 +1,6 @@
 <script setup>
 // SearchView: unified search across users / worlds / groups / public avatars.
-import { ref, computed, onUnmounted } from 'vue';
+import { ref, computed, onDeactivated, onUnmounted } from 'vue';
 import { get } from '../api.js';
 import { openUser, openWorld, openGroup, openAvatar } from '../store.js';
 import { toast } from '../toast.js';
@@ -24,7 +24,7 @@ const TYPES = [
 const TYPE_LABEL = { users: '用户', worlds: '世界', groups: '群组', avatars: '模型' };
 const KIND_LABEL = { user: '玩家', world: '世界', avatar: '模型', group: '群组' };
 const KIND_ICON = { user: 'pi-user', world: 'pi-globe', avatar: 'pi-user-edit', group: 'pi-users' };
-const KIND_TONE = { user: 'accent', world: 'info', avatar: 'ok', group: 'warn' };
+const KIND_TONE = { user: 'accent', world: 'info', avatar: 'success', group: 'warn' };
 
 const q = ref('');
 const type = ref('users');
@@ -65,6 +65,7 @@ async function runSearch() {
   try {
     const r = await get('/api/dashboard/search?type=' + type.value + '&q=' + encodeURIComponent(query) + '&limit=30');
     if (!guard.isCurrent(rec)) return; // stale response
+    if (r && (r.error || r.ok === false)) throw new Error(r.error || '搜索失败');
     results.value = cleanList((r && r.results) || []);
     rememberRecent(type.value, query);
   } catch (e) {
@@ -118,6 +119,7 @@ function openResult(x) {
 
 const recentList = computed(() => cleanList(recent.value));
 
+onDeactivated(() => clearTimeout(debounceTimer));
 onUnmounted(() => clearTimeout(debounceTimer));
 </script>
 

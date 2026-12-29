@@ -115,8 +115,8 @@ const nameOf = (c) => c.nickname || c.displayName || c.userId;
 
 function summaryText() {
   const lines = [];
-  lines.push('RRChat 游玩周报（近 ' + days.value + ' 天）' + (periodLabel.value ? ' ' + periodLabel.value : ''));
-  lines.push(`活跃 ${ov.value.activeDays || 0} 天 · 游玩 ${totalHour.value} · 到访 ${ov.value.worldsRisited || 0} 个世界 · 同屏伙伴 ${ov.value.companionUsers || 0} 位`);
+  lines.push('VRChat 游玩周报（近 ' + days.value + ' 天）' + (periodLabel.value ? ' ' + periodLabel.value : ''));
+  lines.push(`活跃 ${ov.value.activeDays || 0} 天 · 游玩 ${totalHour.value} · 到访 ${ov.value.worldsVisited || 0} 个世界 · 同屏伙伴 ${ov.value.companionUsers || 0} 位`);
   const tw = (report.value?.topWorlds || []).slice(0, 3);
   if (tw.length) lines.push('常去世界：' + tw.map((w) => `${w.name || w.worldId}（${fmtMin(w.minutes)}）`).join('、'));
   const tc = (report.value?.topCompanions || []).slice(0, 3);
@@ -141,7 +141,7 @@ onBeforeUnmount(() => {
     <UiPageHeader
       title="游玩周报"
       icon="pi-book"
-      subtitle="过去周期 RRChat 游玩时长、世界足迹、同玩伙伴与作息画像"
+      subtitle="过去周期 VRChat 游玩时长、世界足迹、同玩伙伴与作息画像"
     >
       <template #actions>
         <UiSegmented
@@ -157,7 +157,7 @@ onBeforeUnmount(() => {
       </template>
     </UiPageHeader>
 
-    <p class="wr-count t-num">{{ periodLabel || '的的 RRChat 活动报告' }} · 北京时间</p>
+    <p class="wr-count t-num">{{ periodLabel || 'VRChat 活动报告' }} · 北京时间</p>
 
     <div v-if="loadErr" class="wr-error" role="alert">
       <div>加载周报失败：{{ loadErr }}</div>
@@ -177,7 +177,7 @@ onBeforeUnmount(() => {
       <div class="wr-kpis">
         <UiStatCard label="活跃天数" :value="ov.activeDays || 0" icon="pi-calendar" tone="accent" />
         <UiStatCard label="游玩总时长" :value="totalHour" icon="pi-clock" tone="info" />
-        <UiStatCard label="到访世界" :value="ov.worldsRisited || 0" icon="pi-globe" tone="success" />
+        <UiStatCard label="到访世界" :value="ov.worldsVisited || 0" icon="pi-globe" tone="success" />
         <UiStatCard label="同屏伙伴" :value="ov.companionUsers || 0" icon="pi-users" tone="warn" />
         <button
           v-if="ov.topCompanion"
@@ -263,7 +263,7 @@ onBeforeUnmount(() => {
               @click="openUser(c.userId)"
             >
               <span class="cp-rank t-num" :class="{ 'is-top': i < 3 }">{{ i + 1 }}</span>
-              <UiAvatar size="xs" :src="c.thumbnail || c.avatarUrl || c.userIcon || ''" :name="nameOf(c)" />
+              <UiAvatar size="xs" :src="c.userIcon || c.thumbnail || c.avatarUrl || ''" :name="nameOf(c)" />
               <span class="cp-name" :title="nameOf(c)">{{ nameOf(c) }}</span>
               <span class="cp-sub t-num">同屏 {{ c.days }} 天 · {{ c.matchCount }} 次</span>
               <span v-if="c.minutes != null" class="cp-min t-mono t-num">{{ fmtMin(c.minutes) }}</span>
@@ -368,6 +368,7 @@ onBeforeUnmount(() => {
 }
 .wr-body { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .wr-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.wr-kpis :deep(.ui-stat__value) { font-size: clamp(14px, 1.15vw, 17px); white-space: nowrap; word-break: keep-all; }
 .wr-best {
   display: flex;
   flex-direction: column;
@@ -511,7 +512,8 @@ onBeforeUnmount(() => {
   position: relative;
   z-index: 1;
   flex: none;
-  width: 80px;
+  width: auto;
+  white-space: nowrap;
   text-align: right;
   font-size: 12px;
   font-weight: 600;
@@ -561,6 +563,9 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 899px) {
+  .wr-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .wr-kpis :deep(.ui-stat) { padding: 10px 12px; }
+  .wr-kpis :deep(.ui-stat__value) { font-size: clamp(14px, 3.9vw, 18px); white-space: nowrap; word-break: keep-all; }
   .ga-row { flex-wrap: wrap; row-gap: 4px; }
   .wr-chips { flex-wrap: wrap; }
   .hr-val { display: none; }
