@@ -1,7 +1,7 @@
 /**
  * audit-core-security.test.mjs — Core/security/live-ops audit regression tests
  *
- * Covers fixes from #144 and #146:
+ * Covers full-repo core/security/live-ops audit fixes:
  *   1. core/plugin-api.js: comma joins, subquery comma joins, WITH+INSERT/DELETE,
  *      PRAGMA schema qualifier, DELETE...USING, case-insensitive AS, rewrite() skipping literals/comments
  *   2. start-monitor.js: groups.resolve cache-miss guard & WS cooldown clear wiring
@@ -9,8 +9,8 @@
  *   4. vrchat-api.js: timeout error message reports actual timeoutMs, _rawRequest search/Content-Type,
  *      saveCookieToFile skips chmod on '.'
  *   5. core/dashboard-services.js: deepIconHistory (offset 400 -> 50/50), needInv negative cache & imgProxy,
- *      needGroup metaRev bump, hoisted instOwnerCache, userProfile raw userId & 90d window,
- *      trackedWatermark & live stats.onlineNow
+ *      needGroup metaRev bump, hoisted instOwnerCache, userProfile raw userId & O(N+M) full-history meet stats,
+ *      stale world_cache async refresh, trackedWatermark & live stats.onlineNow
  *   6. core/http-server.js: buildHealthStatus ISO/number/invalid started, CSRF guard when auth token unset,
  *      handleRpc -32602 for missing rpc/params
  *   7. core/storage.js: run(sql, null)
@@ -240,6 +240,17 @@ test('dashboard-services: deepIconHistory, needInv neg-cache/imgProxy, needGroup
       }
       if (p === '/groups/grp_meta_1') return { status: 200, data: { name: 'Resolved Group', description: '', memberCount: 42 } };
       if (p === '/worlds/wrld_inst_1') return { status: 200, data: { instances: [['12345~public', 5]], occupants: 5 } };
+      if (p === '/worlds/wrld_stale_1') {
+        return {
+          status: 200,
+          data: {
+            id: 'wrld_stale_1',
+            name: 'Stale World Fresh',
+            imageUrl: 'https://api.vrchat.cloud/api/1/file/file_new/2/file',
+            tags: ['system_approved'],
+          },
+        };
+      }
       if (p.startsWith('/instances/wrld_inst_1:')) return { status: 200, data: { ownerId: 'usr_owner1', displayName: 'Room Name' } };
       return { status: 200, data: {} };
     },
@@ -322,19 +333,53 @@ test('dashboard-services: deepIconHistory, needInv neg-cache/imgProxy, needGroup
     const negRow = storage.get(`SELECT payload FROM planet_cache WHERE key = 'invitem:inv_missing_404'`);
     assert.ok(negRow && JSON.parse(negRow.payload).miss === true);
 
+    // b2) stale world_cache async refresh in dashboard.events (refreshes once, then stops when updated_at is fresh)
+    storage.run(
+      `INSERT INTO world_cache (world_id, name, image_url, updated_at) VALUES ('wrld_stale_1', 'Stale World', 'https://api.vrchat.cloud/api/1/file/file_old/1/file', '2026-01-01 00:00:00')`
+    );
+    storage.insertEvent({
+      type: 'friend-location',
+      userId: 'usr_stale_ev',
+      displayName: 'StaleFriend',
+      contentJson: { location: 'wrld_stale_1:100~public' },
+      worldId: 'wrld_stale_1',
+      worldName: 'Stale World',
+      createdAt: new Date(Date.now() + 1000).toISOString(),
+    });
+    await eventsSvc({ limit: 50, offset: 0 });
+    await flushAsync(40);
+    assert.equal(apiHits.get('GET /worlds/wrld_stale_1'), 1, 'stale world_cache entry must trigger async refresh once');
+    const refreshedStale = await eventsSvc({ limit: 52, offset: 0 });
+    await flushAsync(30);
+    const staleEv = refreshedStale.events.find((e) => e.worldId === 'wrld_stale_1');
+    assert.ok(staleEv?.worldImageUrl.includes('file_new%2F2%2Ffile'), 'refreshed worldImageUrl must be served after backfill');
+    assert.equal(apiHits.get('GET /worlds/wrld_stale_1'), 1, 'freshly updated world_cache must not be re-fetched');
+
     // d) worldInstances hoisted instOwnerCache across calls
     const wiSvc = loader.services.get('dashboard.worldInstances');
     await wiSvc({ worldId: 'wrld_inst_1' });
     await wiSvc({ worldId: 'wrld_inst_1' });
     assert.equal(apiHits.get('GET /instances/wrld_inst_1:12345~public'), 1, 'instOwnerCache must persist across requests');
 
-    // e) userProfile queries tracked_non_friends using raw userId
+    // e) userProfile queries tracked_non_friends using raw userId and counts >90d overlap via O(N+M) two-pointer merge
     storage.run(
       `INSERT INTO tracked_non_friends (user_id, display_name, memo) VALUES ($u, 'RawUser', 'raw-memo-ok')`,
       { $u: 'usr_raw_test' }
     );
+    const oldBaseMs = Date.now() - 180 * 86400000;
+    const oldMyStart = new Date(oldBaseMs).toISOString();
+    const oldFriendStart = new Date(oldBaseMs + 10 * 60_000).toISOString();
+    const oldMyEnd = new Date(oldBaseMs + 40 * 60_000).toISOString();
+    const oldFriendEnd = new Date(oldBaseMs + 60 * 60_000).toISOString();
+    storage.insertEvent({ type: 'user-location', userId: 'usr_self', displayName: 'Self', contentJson: { location: 'wrld_old:1~public' }, worldId: 'wrld_old', worldName: 'Old World', createdAt: oldMyStart });
+    storage.insertEvent({ type: 'user-location', userId: 'usr_self', displayName: 'Self', contentJson: { location: 'wrld_other:2~public' }, worldId: 'wrld_other', worldName: 'Other World', createdAt: oldMyEnd });
+    storage.insertEvent({ type: 'friend-location', userId: 'usr_raw_test', displayName: 'RawUser', contentJson: { location: 'wrld_old:1~public' }, worldId: 'wrld_old', worldName: 'Old World', createdAt: oldFriendStart });
+    storage.insertEvent({ type: 'friend-location', userId: 'usr_raw_test', displayName: 'RawUser', contentJson: { location: 'wrld_third:3~public' }, worldId: 'wrld_third', worldName: 'Third World', createdAt: oldFriendEnd });
     const prof = await loader.services.get('dashboard.userProfile')({ userId: 'usr_raw_test' });
     assert.equal(prof.trackedMemo, 'raw-memo-ok');
+    assert.equal(prof.stats.meetCount, 1, '>90d historical overlap must be counted');
+    assert.equal(prof.stats.timeSpentMs, 30 * 60_000, 'two-pointer overlap duration must equal 30 minutes');
+    assert.equal(prof.stats.lastMeet, oldFriendStart);
 
     // f) trackedWatermark notices in-place memo update; stats.onlineNow notices friends.is_online update
     const trackedSvc = loader.services.get('dashboard.trackedNonFriends');

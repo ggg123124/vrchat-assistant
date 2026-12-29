@@ -1896,9 +1896,8 @@ export function registerDashboardServices(loader, ctx) {
     // 见面统计（VRCX 对齐）：
     // VRCX 桌面用本地 gamelog（世界内 OnPlayerJoined/Left）——我在场时对方进出，joinCount=COUNT(DISTINCT location)、timeSpent=SUM(停留时长)。
     // 服务端没有该数据源，用 WS 位置事件推算同屏：我的位置段 ∩ 对方位置段 且 instance 相同（段重叠）。
-    const segSince = new Date(Date.now() - 90 * 86400000).toISOString();
-    const mySegRaw = q1(`SELECT json_extract(content_json,'$.location') loc, created_at at FROM events WHERE type='user-location' AND created_at >= $since AND json_extract(content_json,'$.location') LIKE '%:%' ORDER BY created_at ASC`, { $since: segSince });
-    const theirSegRaw = q1(`SELECT json_extract(content_json,'$.location') loc, created_at at FROM events WHERE user_id=$u AND type='friend-location' AND created_at >= $since AND json_extract(content_json,'$.location') LIKE '%:%' ORDER BY created_at ASC`, { $u: userId, $since: segSince });
+    const mySegRaw = q1(`SELECT json_extract(content_json,'$.location') loc, created_at at FROM events WHERE type='user-location' AND json_extract(content_json,'$.location') LIKE '%:%' ORDER BY created_at ASC`);
+    const theirSegRaw = q1(`SELECT json_extract(content_json,'$.location') loc, created_at at FROM events WHERE user_id=$u AND type='friend-location' AND json_extract(content_json,'$.location') LIKE '%:%' ORDER BY created_at ASC`, { $u: userId });
     const buildSegs = (rows) => {
       const segs = [];
       for (let i = 0; i < rows.length; i++) {
@@ -1913,18 +1912,26 @@ export function registerDashboardServices(loader, ctx) {
     const theirSegs = buildSegs(theirSegRaw);
     let timeSpentMs = 0;          // 同屏重叠时长（一起游玩的时长）
     let lastMeet = '';            // 最后一次同屏开始时间
+    let lastMeetMs = 0;
     const meetLocSet = new Set(); // 同屏过的不同实例（见面的次数 ≈ DISTINCT location）
-    for (const ts of theirSegs) {
-      for (const ms of mySegs) {
-        if (ts.loc !== ms.loc) continue;
-        const s = Math.max(ts.start, ms.start);
-        const e = Math.min(ts.end, ms.end);
-        if (e > s) {
-          meetLocSet.add(ts.loc);
-          timeSpentMs += e - s;
-          if (!lastMeet || ts.start > new Date(lastMeet).getTime()) lastMeet = new Date(ts.start).toISOString();
+    // 双指针归并 O(N+M)：mySegs 与 theirSegs 均按时间升序且各自区间互不重叠，既避免全量历史 O(N×M) 扫描，又完整保留 90 天前的历史同屏口径
+    let i = 0;
+    let j = 0;
+    while (i < mySegs.length && j < theirSegs.length) {
+      const ms = mySegs[i];
+      const ts = theirSegs[j];
+      const s = Math.max(ts.start, ms.start);
+      const e = Math.min(ts.end, ms.end);
+      if (e > s && ts.loc === ms.loc) {
+        meetLocSet.add(ts.loc);
+        timeSpentMs += e - s;
+        if (ts.start > lastMeetMs) {
+          lastMeetMs = ts.start;
+          lastMeet = new Date(ts.start).toISOString();
         }
       }
+      if (ms.end <= ts.end) i++;
+      else j++;
     }
     // 本地 friend 行（最近数据：位置/平台/签名/信任等）
     const localFriend = q1(`SELECT display_name displayName, is_online isOnline, location, world_name worldName, platform, status, status_description statusDescription, trust_level trustLevel, memo, last_seen lastSeen, avatar_image_url avatarUrl, user_icon userIcon, bio FROM friends WHERE user_id=$u`, { $u: userId })[0] || null;
