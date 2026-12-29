@@ -300,7 +300,15 @@ async function _seedTrackedNonFriends() {
       `SELECT user_id FROM events WHERE type IN ('user-location', 'user-update') AND user_id LIKE 'usr_%' LIMIT 1`
     )[0]?.user_id || '';
     const me = await ctx.rateLimiter.execute(() => ctx.api._request('GET', '/auth/user')).catch(() => null);
-    if (me && me.status === 200 && me.data && me.data.id) selfId = me.data.id || selfId;
+    if (me && me.status === 200 && me.data && me.data.id) {
+      selfId = me.data.id || selfId;
+      if (!ctx.serverState.authUser && me.data.displayName) {
+        ctx.serverState.authUser = { id: me.data.id, displayName: me.data.displayName };
+      }
+      if (ctx.wsManager && typeof ctx.wsManager.clearAuthCooldown === 'function') {
+        ctx.wsManager.clearAuthCooldown();
+      }
+    }
     // 启动清理：移除历史误导入的自己
     if (selfId) {
       const del = ctx.storage.run(`DELETE FROM tracked_non_friends WHERE user_id = $u`, { $u: selfId });
@@ -668,7 +676,9 @@ function registerCoreServices(loader, ctx) {
     if (!groupId || !String(groupId).startsWith('grp_')) throw new Error('groupId 必填且以 grp_ 开头');
     const cached = ctx.storage.getGroupCached(groupId);
     const TTL = 7 * 24 * 60 * 60 * 1000;
-    const _ct = Date.parse(String(cached.updated_at).replace(' ', 'T') + 'Z');
+    const _ct = cached && cached.updated_at
+      ? Date.parse(String(cached.updated_at).replace(' ', 'T') + 'Z')
+      : NaN;
     if (!force && cached && cached.name && Number.isFinite(_ct) && (Date.now() - _ct) < TTL) {
       return {
         groupId,
@@ -980,6 +990,9 @@ setOpsLogSink((kind, level, message) => {
         ctx.api.checkAuth().then((res) => {
           if (res.valid) {
             ctx.serverState.authUser = { id: res.user.id, displayName: res.displayName };
+            if (ctx.wsManager && typeof ctx.wsManager.clearAuthCooldown === 'function') {
+              ctx.wsManager.clearAuthCooldown();
+            }
           }
         }).catch((err) => {
           log(`[警告] 认证复查失败: ${err.message}`);

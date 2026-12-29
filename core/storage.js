@@ -261,7 +261,7 @@ export class Storage {
 
   run(sql, params = {}) {
     const stmt = this._prepare(sql);
-    if (params !== undefined && Object.keys(params).length > 0) {
+    if (params && Object.keys(params).length > 0) {
       return stmt.run(this._normParams(params));
     }
     return stmt.run();

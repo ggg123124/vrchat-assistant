@@ -107,13 +107,15 @@ test('vrchat-api.js：全部底层请求站点均配置 req.setTimeout 超时兜
   // R1 起请求站点为协议分流的 lib.request(options, ...)（生产 https / 测试 http stub），
   // 超时调用为 requestTimeoutMs()（VRC_MONITOR_API_TIMEOUT_MS 测试开关，默认 30000ms）
   const requestSites = [...src.matchAll(/lib\.request\(options/g)].length;
-  const setTimeoutSites = [...src.matchAll(/req\.setTimeout\(requestTimeoutMs\(\)/g)].length;
+  const setTimeoutSites = [
+    ...src.matchAll(/(?:const\s+timeoutMs\s*=\s*requestTimeoutMs\(\);\s*req\.setTimeout\(timeoutMs|req\.setTimeout\(requestTimeoutMs\(\))/g),
+  ].length;
 
   assert.ok(requestSites >= 1, 'vrchat-api.js 应至少有一处底层请求站点');
   assert.equal(
     setTimeoutSites,
     requestSites,
-    `每一处 lib.request(options 都需配 req.setTimeout(requestTimeoutMs())：request=${requestSites}, setTimeout=${setTimeoutSites}`
+    `每一处 lib.request(options 都需配 req.setTimeout(requestTimeoutMs()/timeoutMs)：request=${requestSites}, setTimeout=${setTimeoutSites}`
   );
 });
 

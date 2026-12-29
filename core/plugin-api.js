@@ -171,6 +171,14 @@ const TABLE_VALUED_FUNCTIONS = new Set([
 // 语句级拒绝：作用域为整个数据库/连接、不出现表名位置、可整库导出或外部挂载的语句
 // （#167 ⚠️2：VACUUM INTO 可整库导出；ATTACH/DETACH 挂载外部库后可跨库引用核心表）
 const FORBIDDEN_STATEMENTS = new Set(['VACUUM', 'ATTACH', 'DETACH']);
+// 结束 FROM/USING 子句的关键字（遇到后顶层 `,` 不再引入表名；ON 不在此列，因 `JOIN ... ON a=b, events` 在 SQLite 中仍是逗号连接）
+const FROM_END_KEYWORDS = new Set([
+  'WHERE', 'GROUP', 'ORDER', 'LIMIT', 'OFFSET', 'SET', 'HAVING', 'WINDOW',
+  'UNION', 'INTERSECT', 'EXCEPT', 'RETURNING', 'VALUES', 'INTO',
+  'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'DO', 'CONFLICT', 'FOR',
+]);
+// 结束 WITH CTE 列表的主语句首词
+const WITH_END_KEYWORDS = new Set(['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE']);
 
 /**
  * 白名单扫描：SQL 中表名位置的标识符必须全部以本插件 prefix 开头。
@@ -181,8 +189,10 @@ export function findForeignTableName(sql, prefix) {
   const n = sql.length;
   let i = 0;
   let expectingTable = false;   // 上一个关键字引入了表名，等待候选
+  let inFrom = false;           // 当前括号层级是否位于 FROM / DELETE ... USING 子句中（用于捕获逗号连接）
+  const fromStack = [];         // 保存外层括号的 inFrom 状态
   let stmtFirst = true;         // 处于语句首
-  let stmtKind = 'other';       // 'index-trigger' 时首个 ON 引入表名（CREATE INDEX/TRIGGER）
+  let stmtKind = 'other';       // 'index-trigger' | 'delete' | 'other'
   let pendingCreate = false;    // 语句首词是 CREATE，等待 INDEX/TRIGGER 判定
   let pragmaPending = false;    // 语句首词是 PRAGMA，等待 pragma 名
   let onConsumed = false;       // 本语句首个 ON 是否已用于表名位置
@@ -193,6 +203,8 @@ export function findForeignTableName(sql, prefix) {
 
   const resetStatement = () => {
     expectingTable = false;
+    inFrom = false;
+    fromStack.length = 0;
     stmtFirst = true;
     stmtKind = 'other';
     pendingCreate = false;
@@ -200,6 +212,8 @@ export function findForeignTableName(sql, prefix) {
     onConsumed = false;
     inWith = false;
     renameTo = false;
+    parenDepth = 0;
+    cteNames.clear();
   };
 
   while (i < n) {
@@ -246,10 +260,22 @@ export function findForeignTableName(sql, prefix) {
       continue;
     }
 
-    if (ch === '(') { parenDepth++; i++; continue; }
+    if (ch === '(') {
+      fromStack.push(inFrom);
+      inFrom = false;
+      parenDepth++;
+      i++;
+      continue;
+    }
     if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
+      inFrom = fromStack.length ? fromStack.pop() : false;
       if (expectingTable) expectingTable = false;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      if (inFrom) expectingTable = true;
       i++;
       continue;
     }
@@ -263,15 +289,16 @@ export function findForeignTableName(sql, prefix) {
       i = j;
       const up = word.toUpperCase();
 
-      // WITH 子句（深度 0）：收集 CTE 名（词后紧跟 ( 或 AS），主 SELECT 出现即结束
+      // WITH 子句（深度 0）：收集 CTE 名（词后紧跟 ( 或 AS，大小写不敏感），主语句词出现即结束
       if (inWith && parenDepth === 0) {
-        if (up === 'SELECT') {
+        if (WITH_END_KEYWORDS.has(up)) {
           inWith = false;
+          if (up === 'DELETE') stmtKind = 'delete';
         } else {
           let k = i;
           while (k < n && /\s/.test(sql[k])) k++;
           if (sql[k] === '(') cteNames.add(word.toLowerCase());
-          else if (sql.startsWith('AS', k) && !/[A-Za-z0-9_]/.test(sql[k + 2] || '')) {
+          else if (sql.slice(k, k + 2).toUpperCase() === 'AS' && !/[A-Za-z0-9_]/.test(sql[k + 2] || '')) {
             cteNames.add(word.toLowerCase());
           }
         }
@@ -288,6 +315,7 @@ export function findForeignTableName(sql, prefix) {
         if (up === 'CREATE') { pendingCreate = true; continue; }
         if (up === 'WITH') { inWith = true; continue; }
         if (up === 'PRAGMA') { pragmaPending = true; continue; }
+        if (up === 'DELETE') { stmtKind = 'delete'; }
       }
       if (pendingCreate) {
         if (up !== 'UNIQUE' && up !== 'TEMP' && up !== 'TEMPORARY') {
@@ -296,6 +324,13 @@ export function findForeignTableName(sql, prefix) {
         }
       }
       if (pragmaPending) {
+        let k = i;
+        while (k < n && /\s/.test(sql[k])) k++;
+        if (sql[k] === '.') {
+          // 跳过 PRAGMA 的 schema 限定符（如 PRAGMA main.table_info(events) / temp.table_info(...)）
+          i = k + 1;
+          continue;
+        }
         pragmaPending = false;
         if (PRAGMA_TABLE_NAMES.has(up)) expectingTable = true;
         continue;
@@ -318,7 +353,17 @@ export function findForeignTableName(sql, prefix) {
       }
 
       // 关键字引入表名；CREATE INDEX/TRIGGER 语句中首个 ON 引入表名
+      if (FROM_END_KEYWORDS.has(up)) inFrom = false;
+      if (up === 'FROM' || up === 'JOIN') inFrom = true;
       if (TABLE_INTRO_KEYWORDS.has(up)) expectingTable = true;
+      if (up === 'USING' && stmtKind === 'delete') {
+        let k = i;
+        while (k < n && /\s/.test(sql[k])) k++;
+        if (sql[k] !== '(') {
+          expectingTable = true;
+          inFrom = true;
+        }
+      }
       if (up === 'ON' && stmtKind === 'index-trigger' && !onConsumed) {
         onConsumed = true;
         expectingTable = true;
@@ -362,6 +407,8 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
   let i = 0;
   const n = sql.length;
   let expectingTable = false;
+  let inFrom = false;
+  const fromStack = [];
   let tableDef = false;       // 当前期待的表名属于 CREATE/ALTER TABLE 的定义
   let stmtFirst = true;
   let stmtKind = 'other';
@@ -376,6 +423,8 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
 
   const resetStatement = () => {
     expectingTable = false;
+    inFrom = false;
+    fromStack.length = 0;
     tableDef = false;
     stmtFirst = true;
     stmtKind = 'other';
@@ -385,6 +434,7 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
     pragmaPending = false;
     onConsumed = false;
     inWith = false;
+    parenDepth = 0;
     cteNames.clear();
   };
 
@@ -484,10 +534,24 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
       continue;
     }
 
-    if (ch === '(') { parenDepth++; result += ch; i++; continue; }
+    if (ch === '(') {
+      fromStack.push(inFrom);
+      inFrom = false;
+      parenDepth++;
+      result += ch;
+      i++;
+      continue;
+    }
     if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1);
+      inFrom = fromStack.length ? fromStack.pop() : false;
       if (expectingTable) { expectingTable = false; tableDef = false; }
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === ',') {
+      if (inFrom) expectingTable = true;
       result += ch;
       i++;
       continue;
@@ -502,15 +566,16 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
       const up = word.toUpperCase();
       const wordLower = word.toLowerCase();
 
-      // WITH 子句（深度 0）：收集 CTE 名
+      // WITH 子句（深度 0）：收集 CTE 名（AS 大小写不敏感，主语句词出现即结束）
       if (inWith && parenDepth === 0) {
-        if (up === 'SELECT') {
+        if (WITH_END_KEYWORDS.has(up)) {
           inWith = false;
+          if (up === 'DELETE') stmtKind = 'delete';
         } else {
           let k = j;
           while (k < n && /\s/.test(sql[k])) k++;
           if (sql[k] === '(') cteNames.add(wordLower);
-          else if (sql.startsWith('AS', k) && !/[A-Za-z0-9_]/.test(sql[k + 2] || '')) {
+          else if (sql.slice(k, k + 2).toUpperCase() === 'AS' && !/[A-Za-z0-9_]/.test(sql[k + 2] || '')) {
             cteNames.add(wordLower);
           }
         }
@@ -528,6 +593,7 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
         if (up === 'ALTER') { pendingAlter = true; }
         if (up === 'WITH') { inWith = true; }
         if (up === 'PRAGMA') { pragmaPending = true; }
+        if (up === 'DELETE') { stmtKind = 'delete'; }
       }
       if (pendingCreate && up !== 'CREATE') {
         if (up === 'TABLE') tableDef = true;
@@ -541,6 +607,14 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
         pendingAlter = false;
       }
       if (pragmaPending && up !== 'PRAGMA') {
+        let k = j;
+        while (k < n && /\s/.test(sql[k])) k++;
+        if (sql[k] === '.') {
+          // 跳过 PRAGMA schema 限定符（main./temp. 等）
+          result += sql.slice(i, k + 1);
+          i = k + 1;
+          continue;
+        }
         pragmaPending = false;
         if (PRAGMA_TABLE_NAMES.has(up)) expectingTable = true;
         result += word;
@@ -566,8 +640,18 @@ export function rewritePluginTableNames(sql, pluginName, prefix) {
         }
       }
 
+      if (FROM_END_KEYWORDS.has(up)) inFrom = false;
+      if (up === 'FROM' || up === 'JOIN') inFrom = true;
       if (TABLE_INTRO_KEYWORDS.has(up)) {
         expectingTable = true;
+      }
+      if (up === 'USING' && stmtKind === 'delete') {
+        let k = j;
+        while (k < n && /\s/.test(sql[k])) k++;
+        if (sql[k] !== '(') {
+          expectingTable = true;
+          inFrom = true;
+        }
       }
       if (up === 'ON' && stmtKind === 'index-trigger' && !onConsumed) {
         onConsumed = true;
@@ -642,16 +726,69 @@ function buildDbNamespace({ pluginName, prefix, ctx }) {
   }
 
   function rewrite(sql) {
-    const sorted = Array.from(aliases).sort((a, b) => b.length - a.length);
-    for (const alias of sorted) {
+    if (!aliases.size) return sql;
+    const aliasMap = new Map();
+    for (const alias of aliases) {
       const actual = getActual(alias);
       // 仅当实际表名含非标识符字符（如连字符插件的 plg_emoji-notes_notes）才加双引号；
       // 否则不加——避免把 SQL 里已带引号的别名（如 events 的 "store"）套成双重引号导致语法错误。
       const needsQuote = /[^a-zA-Z0-9_]/.test(actual);
-      const replacement = needsQuote ? `"${actual}"` : actual;
-      sql = sql.replace(new RegExp(`\\b${alias}\\b`, 'g'), replacement);
+      aliasMap.set(alias, { actual, replacement: needsQuote ? `"${actual}"` : actual });
     }
-    return sql;
+    let out = '';
+    let i = 0;
+    const n = sql.length;
+    while (i < n) {
+      const ch = sql[i];
+      const start = i;
+      // 跳过单引号字符串字面量（含 '' 转义），避免误改字面量内容
+      if (ch === "'") {
+        i++;
+        while (i < n) {
+          if (sql[i] === "'") {
+            if (sql[i + 1] === "'") { i += 2; continue; }
+            i++;
+            break;
+          }
+          i++;
+        }
+        out += sql.slice(start, i);
+        continue;
+      }
+      // 跳过行注释 / 块注释
+      if (ch === '-' && sql[i + 1] === '-') {
+        i += 2;
+        while (i < n && sql[i] !== '\n') i++;
+        out += sql.slice(start, i);
+        continue;
+      }
+      if (ch === '/' && sql[i + 1] === '*') {
+        i += 2;
+        while (i < n && !(sql[i] === '*' && sql[i + 1] === '/')) i++;
+        i = Math.min(i + 2, n);
+        out += sql.slice(start, i);
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let j = i;
+        while (j < n && /[A-Za-z0-9_]/.test(sql[j])) j++;
+        const word = sql.slice(i, j);
+        const hit = aliasMap.get(word);
+        if (hit) {
+          const prevChar = i > 0 ? sql[i - 1] : '';
+          const nextChar = j < n ? sql[j] : '';
+          // 已处于双引号内时不再重复包裹引号
+          out += (prevChar === '"' && nextChar === '"') ? hit.actual : hit.replacement;
+        } else {
+          out += word;
+        }
+        i = j;
+        continue;
+      }
+      out += ch;
+      i++;
+    }
+    return out;
   }
 
   function runStmt(alias, sql, params, method) {
