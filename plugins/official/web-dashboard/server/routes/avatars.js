@@ -1,9 +1,22 @@
 import { parseLimit, readJsonBody, sendJson } from '../http.js';
-import { getCached, getStale, setBoundedMap, setCached, singleflight } from '../state.js';
+import {
+  CACHE_TTLS,
+  getCached,
+  getStale,
+  isCacheablePayload,
+  persistGet,
+  persistSet,
+  setBoundedMap,
+  setCached,
+  singleflight,
+} from '../state.js';
 
 // /auth/user 结果缓存：uid 与当前模型短时间内不变，避免每次冷缓存都串行多 1 个限流请求
 let meCache = { at: 0, data: null };
 let meInflight = null;
+export function clearMeCache() {
+  meCache = { at: 0, data: null };
+}
 const ME_TTL = 300_000;
 function refreshMe(api) {
   if (meInflight) return meInflight;
@@ -21,7 +34,7 @@ function refreshMe(api) {
 export async function loadMe(api, fresh = false) {
   if (!fresh && meCache.data && Date.now() - meCache.at < ME_TTL) return meCache.data;
   if (!fresh && meCache.data) {
-    refreshMe(api).catch(() => {});
+    refreshMe(api).catch((err) => api?.log?.(`[dashboard] SWR loadMe 刷新失败: ${err?.message || err}`));
     return meCache.data;
   }
   return refreshMe(api);
@@ -76,7 +89,7 @@ const avatarDetailCache = new Map();
 const AVATAR_DETAIL_TTL = 30 * 60_000;
 const AVATAR_DETAIL_MAX = 300;
 async function loadAvatarDetail(api, avatarId) {
-  const avatar = await api.vrchat.fetch(`/avatars/${avatarId}`);
+  const avatar = await api.vrchat.fetch(`/avatars/${encodeURIComponent(avatarId)}`);
   return {
     avatarId: avatar.id,
     name: avatar.name,
@@ -106,7 +119,7 @@ export async function loadAvatarName(api, avatarId) {
     if (c) {
       loadAvatarDetail(api, avatarId)
         .then((d) => setBoundedMap(avatarDetailCache, avatarId, { at: Date.now(), data: d }, AVATAR_DETAIL_MAX, AVATAR_DETAIL_TTL))
-        .catch(() => {});
+        .catch((err) => api?.log?.(`[dashboard] SWR avatarName(${avatarId}) 刷新失败: ${err?.message || err}`));
       return c.data.name || '';
     }
     return '';
@@ -114,6 +127,7 @@ export async function loadAvatarName(api, avatarId) {
 }
 
 export function registerAvatarRoutes(api, dashboardState) {
+  const logSwrErr = (label, err) => api?.log?.(`[dashboard] SWR ${label} 刷新失败: ${err?.message || err}`);
   api.http.registerRoute({
     method: 'GET',
     path: '/api/dashboard/moderation',
@@ -136,14 +150,14 @@ export function registerAvatarRoutes(api, dashboardState) {
           blocked: blocked.status === 'fulfilled' ? normalize(blocked.value) : null,
           muted: muted.status === 'fulfilled' ? normalize(muted.value) : null,
         };
-        if (payload.blocked !== null || payload.muted !== null) {
+        if (isCacheablePayload(payload) && (payload.blocked !== null || payload.muted !== null)) {
           setCached(dashboardState, 'moderation', payload);
         }
         return payload;
       });
       const stale = getStale(dashboardState, 'moderation');
       if (stale) {
-        refresh().catch(() => {});
+        refresh().catch((err) => logSwrErr('moderation', err));
         return sendJson(res, stale);
       }
       sendJson(res, await refresh());
@@ -171,7 +185,7 @@ export function registerAvatarRoutes(api, dashboardState) {
           }
         } catch { /* 快照不可用时放行（保持可用性） */ }
         await api.vrchat.unplayerModerate(userId, type);
-        setCached(dashboardState, 'moderation', null); // 失效缓存，下次拉新
+        setCached(dashboardState, 'moderation', null, 0); // 失效缓存，下次拉新
         sendJson(res, { ok: true });
       } catch (e) {
         sendJson(res, { error: String(e.message || e) });
@@ -185,18 +199,21 @@ export function registerAvatarRoutes(api, dashboardState) {
     handler: async (req, res) => {
       const url = new URL(req.url, 'http://localhost');
       const limit = parseLimit(url.searchParams.get('limit') || 40, 30, 100);
+      const ck = `avatars:${limit}`;
       // 1) 有效缓存：直接返回
-      const cached = getCached(dashboardState, 'avatars');
-      if (cached) return sendJson(res, cached);
-      const refresh = () => singleflight(dashboardState, 'avatars', async () => {
+      const cached = persistGet(dashboardState, ck);
+      if (cached && cached.data && Date.now() - cached.at < CACHE_TTLS.avatars) {
+        return sendJson(res, cached.data);
+      }
+      const refresh = () => singleflight(dashboardState, ck, async () => {
         const payload = await loadAvatarsPayload(api, limit);
-        return setCached(dashboardState, 'avatars', payload);
+        if (isCacheablePayload(payload)) persistSet(dashboardState, ck, payload);
+        return payload;
       });
       // 2) 过期但有旧数据：先返回旧数据秒开，后台异步刷新（stale-while-revalidate）
-      const stale = getStale(dashboardState, 'avatars');
-      if (stale) {
-        refresh().catch(() => {});
-        return sendJson(res, stale);
+      if (cached && cached.data) {
+        refresh().catch((err) => logSwrErr(ck, err));
+        return sendJson(res, cached.data);
       }
       // 3) 真正冷缓存：singleflight 拉取
       try {
@@ -220,7 +237,9 @@ export function registerAvatarRoutes(api, dashboardState) {
       if (c) {
         // 过期有旧数据：先返回秒开，后台刷新
         sendJson(res, c.data);
-        loadAvatarDetail(api, avatarId).then((d) => setBoundedMap(avatarDetailCache, avatarId, { at: Date.now(), data: d }, AVATAR_DETAIL_MAX, AVATAR_DETAIL_TTL)).catch(() => {});
+        loadAvatarDetail(api, avatarId)
+          .then((d) => setBoundedMap(avatarDetailCache, avatarId, { at: Date.now(), data: d }, AVATAR_DETAIL_MAX, AVATAR_DETAIL_TTL))
+          .catch((err) => logSwrErr(`avatar(${avatarId})`, err));
         return;
       }
       try {

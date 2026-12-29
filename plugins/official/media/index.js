@@ -161,7 +161,7 @@ export default function register(api) {
     if (!targetId) throw new Error('Unable to determine current user');
 
     const n = Math.max(1, Math.min(100, Number(limit) || 100));
-    const data = await api.vrchat.fetch(`/prints/user/${targetId}?n=${n}`);
+    const data = await api.vrchat.fetch(`/prints/user/${encodeURIComponent(targetId)}?n=${n}`);
 
     const prints = Array.isArray(data) ? data : [];
     return {
@@ -185,7 +185,7 @@ export default function register(api) {
     if (!confirm) {
       return { printId, confirmRequired: true, message: '删除相册照片不可逆，请传 confirm: true 确认执行' };
     }
-    await api.vrchat.fetch(`/prints/${printId}`, { method: 'DELETE' });
+    await api.vrchat.fetch(`/prints/${encodeURIComponent(printId)}`, { method: 'DELETE' });
     return { printId, ok: true };
   }
 
@@ -214,7 +214,7 @@ export default function register(api) {
     if (!confirm) {
       return { fileId, confirmRequired: true, message: '删除图库图片不可逆，请传 confirm: true 确认执行' };
     }
-    await api.vrchat.fetch(`/file/${fileId}`, { method: 'DELETE' });
+    await api.vrchat.fetch(`/file/${encodeURIComponent(fileId)}`, { method: 'DELETE' });
     return { fileId, ok: true };
   }
 
@@ -225,7 +225,7 @@ export default function register(api) {
     const userId = user?.id;
     if (!userId) throw new Error('Unable to determine current user');
 
-    const data = await api.vrchat.fetch(`/prints/user/${userId}?n=100`);
+    const data = await api.vrchat.fetch(`/prints/user/${encodeURIComponent(userId)}?n=100`);
     const prints = Array.isArray(data) ? data : [];
     const print = prints.find(p => p.id === printId);
     if (!print) throw new Error(`未找到 printId: ${printId}`);

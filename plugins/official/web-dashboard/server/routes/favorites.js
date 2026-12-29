@@ -1,23 +1,33 @@
 import { parseLimit, readJsonBody, sendJson } from '../http.js';
-import { getCached, getStale, setCached, singleflight } from '../state.js';
+import {
+  CACHE_TTLS,
+  getCached,
+  getStale,
+  invalidateCachePrefix,
+  isCacheablePayload,
+  persistGet,
+  persistSet,
+  setCached,
+  singleflight,
+} from '../state.js';
 import { safeModeBlockIrreversible } from '../safe-mode.js';
 
 // 收藏变更后失效相关缓存（world→favoriteWorlds/favoriteGroups；avatar→avatars/favoriteAvatars/favoriteGroups；friend→favoriteFriends/favoriteGroups）
 function invalidateFavCaches(state, type) {
   try {
     if (type === 'world') {
-      setCached(state, 'favoriteWorlds', null, 0);
-      setCached(state, 'favoriteGroups', null, 0);
+      invalidateCachePrefix(state, 'favoriteWorlds');
+      invalidateCachePrefix(state, 'favoriteGroups');
     } else if (type === 'friend') {
-      setCached(state, 'favoriteFriends', null, 0);
-      setCached(state, 'favoriteGroups', null, 0);
+      invalidateCachePrefix(state, 'favoriteFriends');
+      invalidateCachePrefix(state, 'favoriteGroups');
     } else if (type === 'avatar') {
-      setCached(state, 'avatars', null, 0);
-      setCached(state, 'favoriteAvatars', null, 0);
-      setCached(state, 'favoriteGroups', null, 0);
+      invalidateCachePrefix(state, 'avatars');
+      invalidateCachePrefix(state, 'favoriteAvatars');
+      invalidateCachePrefix(state, 'favoriteGroups');
     } else if (type === 'group') {
-      setCached(state, 'favoriteGroups', null, 0);
-      setCached(state, 'favoriteWorlds', null, 0);
+      invalidateCachePrefix(state, 'favoriteGroups');
+      invalidateCachePrefix(state, 'favoriteWorlds');
     }
   } catch { /* 缓存键不存在时忽略 */ }
 }
@@ -27,11 +37,15 @@ async function loadFavoriteWorlds(api, limit) {
   // 上游 get_my_favorite_worlds 已一次拉全（/worlds/favorites，秒级）且返回 favoriteGroup/worldName/imageUrl 等完整字段，
   // 无需再单独拉 /favorites 收藏分组（旧实现多一次限流请求，串行排队拖慢冷加载）
   const worldsRes = await api.tools.call('get_my_favorite_worlds', { limit });
-  const worlds = (worldsRes && Array.isArray(worldsRes.worlds)) ? worldsRes.worlds : [];
-  return { worlds, count: worlds.length, message: (worldsRes && worldsRes.message) || 'ok' };
+  if (!isCacheablePayload(worldsRes)) {
+    throw new Error((worldsRes && (worldsRes.error || worldsRes.message)) || '收藏世界拉取失败');
+  }
+  const worlds = Array.isArray(worldsRes.worlds) ? worldsRes.worlds : [];
+  return { worlds, count: worlds.length, message: worldsRes.message || 'ok' };
 }
 
 export function registerFavoriteRoutes(api, dashboardState) {
+  const logSwrErr = (label, err) => api?.log?.(`[dashboard] SWR ${label} 刷新失败: ${err?.message || err}`);
   api.http.registerRoute({
     method: 'GET',
     path: '/api/dashboard/favorites',
@@ -45,17 +59,38 @@ export function registerFavoriteRoutes(api, dashboardState) {
         if (cached) return sendJson(res, cached);
         const refresh = () => singleflight(dashboardState, 'favoriteFriends', async () => {
           const favs = await api.vrchat.fetch('/favorites?type=friend');
-          const list = (Array.isArray(favs) ? favs : []).map(f => ({
-            userId: f.friendId || f.id || '',
-            name: f.displayName || f.name || '',
-            note: f.note || '',
-            tags: Array.isArray(f.tags) ? f.tags : [],
-          }));
-          return setCached(dashboardState, 'favoriteFriends', { count: list.length, favorites: list });
+          let friendRows = [];
+          try {
+            const consumed = api.consume('dashboard.friends', { limit: 1000 });
+            const resolved = consumed && typeof consumed.then === 'function' ? await consumed : consumed;
+            friendRows = Array.isArray(resolved) ? resolved : ((resolved && resolved.friends) || []);
+          } catch (err) {
+            api?.log?.(`[dashboard] favoriteFriends 好友状态富化失败: ${err?.message || err}`);
+          }
+          const friendMap = new Map(friendRows.map((fr) => [fr.userId || fr.id, fr]));
+          const list = (Array.isArray(favs) ? favs : []).map((f) => {
+            const userId = f.favoriteId || f.friendId || f.id || '';
+            const fr = friendMap.get(userId) || {};
+            return {
+              userId,
+              name: fr.displayName || f.displayName || f.name || '',
+              note: f.note || '',
+              tags: Array.isArray(f.tags) ? f.tags : [],
+              avatarUrl: fr.avatarUrl || fr.userIcon || '',
+              isOnline: !!fr.isOnline,
+              status: fr.status || '',
+              statusDescription: fr.statusDescription || '',
+              trustLevel: fr.trustLevel || '',
+              platform: fr.platform || '',
+            };
+          });
+          const payload = { count: list.length, favorites: list };
+          if (isCacheablePayload(payload)) setCached(dashboardState, 'favoriteFriends', payload);
+          return payload;
         });
         const stale = getStale(dashboardState, 'favoriteFriends');
         if (stale) {
-          refresh().catch(() => {});
+          refresh().catch((err) => logSwrErr('favoriteFriends', err));
           return sendJson(res, stale);
         }
         try {
@@ -68,11 +103,12 @@ export function registerFavoriteRoutes(api, dashboardState) {
         if (cached) return sendJson(res, cached);
         const refresh = () => singleflight(dashboardState, 'favoriteGroups', async () => {
           const r = await api.tools.call('get_my_favorite_groups', {});
-          return setCached(dashboardState, 'favoriteGroups', r);
+          if (isCacheablePayload(r)) setCached(dashboardState, 'favoriteGroups', r);
+          return r;
         });
         const stale = getStale(dashboardState, 'favoriteGroups');
         if (stale) {
-          refresh().catch(() => {});
+          refresh().catch((err) => logSwrErr('favoriteGroups', err));
           return sendJson(res, stale);
         }
         try {
@@ -81,9 +117,12 @@ export function registerFavoriteRoutes(api, dashboardState) {
           sendJson(res, { error: String(e.message || e) });
         }
       } else if (type === 'avatars') {
-        const cached = getCached(dashboardState, 'favoriteAvatars');
-        if (cached) return sendJson(res, cached);
-        const refresh = () => singleflight(dashboardState, 'favoriteAvatars', async () => {
+        const ck = `favoriteAvatars:${limit}`;
+        const cached = persistGet(dashboardState, ck);
+        if (cached && cached.data && Date.now() - cached.at < CACHE_TTLS.favoriteAvatars) {
+          return sendJson(res, cached.data);
+        }
+        const refresh = () => singleflight(dashboardState, ck, async () => {
           // 收藏记录（含 favoriteGroup 分组）+ 模型详情合并；
           // 区分「无收藏」与「API 失败」：收藏列表拉取失败时如实报错，不返回误导的空列表
           const [favsRes, avsRes] = await Promise.allSettled([
@@ -108,12 +147,13 @@ export function registerFavoriteRoutes(api, dashboardState) {
               releaseStatus: a.releaseStatus || '',
             };
           });
-          return setCached(dashboardState, 'favoriteAvatars', { count: list.length, avatars: list });
+          const payload = { count: list.length, avatars: list };
+          if (isCacheablePayload(payload)) persistSet(dashboardState, ck, payload);
+          return payload;
         });
-        const stale = getStale(dashboardState, 'favoriteAvatars');
-        if (stale) {
-          refresh().catch(() => {});
-          return sendJson(res, stale);
+        if (cached && cached.data) {
+          refresh().catch((err) => logSwrErr(ck, err));
+          return sendJson(res, cached.data);
         }
         try {
           sendJson(res, await refresh());
@@ -121,17 +161,20 @@ export function registerFavoriteRoutes(api, dashboardState) {
           sendJson(res, { count: 0, avatars: [], error: String(e.message || e) });
         }
       } else {
-        const cached = getCached(dashboardState, 'favoriteWorlds');
-        if (cached) return sendJson(res, cached);
-        const refresh = () => singleflight(dashboardState, 'favoriteWorlds', async () => {
+        const ck = `favoriteWorlds:${limit}`;
+        const cached = persistGet(dashboardState, ck);
+        if (cached && cached.data && Date.now() - cached.at < CACHE_TTLS.favoriteWorlds) {
+          return sendJson(res, cached.data);
+        }
+        const refresh = () => singleflight(dashboardState, ck, async () => {
           const payload = await loadFavoriteWorlds(api, limit);
-          return setCached(dashboardState, 'favoriteWorlds', payload);
+          if (isCacheablePayload(payload)) persistSet(dashboardState, ck, payload);
+          return payload;
         });
         // stale-while-revalidate：有旧缓存先秒回，后台刷新（避免冷缓存 7s+ 干等）
-        const stale = getStale(dashboardState, 'favoriteWorlds');
-        if (stale) {
-          refresh().catch(() => {});
-          return sendJson(res, stale);
+        if (cached && cached.data) {
+          refresh().catch((err) => logSwrErr(ck, err));
+          return sendJson(res, cached.data);
         }
         try {
           sendJson(res, await refresh());
@@ -166,8 +209,8 @@ export function registerFavoriteRoutes(api, dashboardState) {
           const key = type === 'avatar' ? 'avatarId' : 'friendId';
           const rec = (Array.isArray(favs) ? favs : []).find(f => f.favoriteId === id || f[key] === id);
           if (!rec) return sendJson(res, { ok: false, error: '未找到收藏记录' });
+          await api.vrchat.fetch(`/favorites/${encodeURIComponent(rec.id)}`, { method: 'DELETE' });
           invalidateFavCaches(dashboardState, type);
-          await api.vrchat.fetch(`/favorites/${rec.id}`, { method: 'DELETE' });
           return sendJson(res, { ok: true });
         }
         return sendJson(res, { ok: false, error: 'unknown type' });

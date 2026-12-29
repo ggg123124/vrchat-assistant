@@ -2,6 +2,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import {
   registerImageProxyRoutes,
   resetImageProxyState,
@@ -54,15 +57,28 @@ function makeRes() {
 
 describe('image-proxy resilience', () => {
   let origFetch;
+  let origDir;
+  let origDbPath;
+  let tmpDir;
 
   beforeEach(() => {
     origFetch = globalThis.fetch;
+    origDir = process.env.VRC_MONITOR_DIR;
+    origDbPath = process.env.VRC_MONITOR_DB_PATH;
+    tmpDir = mkdtempSync(path.join(tmpdir(), 'vrc-img-resilience-'));
+    process.env.VRC_MONITOR_DIR = tmpDir;
+    delete process.env.VRC_MONITOR_DB_PATH;
     resetImageProxyState();
   });
 
   afterEach(() => {
     globalThis.fetch = origFetch;
+    if (origDir === undefined) delete process.env.VRC_MONITOR_DIR;
+    else process.env.VRC_MONITOR_DIR = origDir;
+    if (origDbPath === undefined) delete process.env.VRC_MONITOR_DB_PATH;
+    else process.env.VRC_MONITOR_DB_PATH = origDbPath;
     resetImageProxyState();
+    rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('deduplicates concurrent in-flight requests for the same URL into one upstream fetch', async () => {
@@ -109,13 +125,13 @@ describe('image-proxy resilience', () => {
     assert.equal(fetchCalls, 1);
     assert.equal(first.result().status, 200);
     assert.equal(first.result().headers['Content-Type'], 'image/svg+xml');
-    assert.equal(first.result().headers['Cache-Control'], 'public, max-age=60');
+    assert.equal(first.result().headers['Cache-Control'], 'no-store');
 
     const second = makeRes();
     await handler({ url, destroyed: false, on() {}, off() {} }, second.res);
     assert.equal(fetchCalls, 1);
     assert.equal(second.result().headers['Content-Type'], 'image/svg+xml');
-    assert.equal(second.result().headers['Cache-Control'], 'public, max-age=60');
+    assert.equal(second.result().headers['Cache-Control'], 'no-store');
   });
 
   it('retries at most once on 5xx and caches failure in negative cache', async () => {
@@ -135,7 +151,7 @@ describe('image-proxy resilience', () => {
     await handler({ url, destroyed: false, on() {}, off() {} }, first.res);
     assert.equal(fetchCalls, 2);
     assert.equal(first.result().headers['Content-Type'], 'image/svg+xml');
-    assert.equal(first.result().headers['Cache-Control'], 'public, max-age=60');
+    assert.equal(first.result().headers['Cache-Control'], 'no-store');
 
     const second = makeRes();
     await handler({ url, destroyed: false, on() {}, off() {} }, second.res);
@@ -264,5 +280,91 @@ describe('image-proxy resilience', () => {
       await new Promise((r) => setTimeout(r, 15));
     }
     await allPending;
+  });
+
+  it('recovers stale /api/1/file/<id>/<ver>/file 404 via next version or /image/<id>/<ver>/256', async () => {
+    const handler = createHarness();
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const fileId = 'file_088b49c6-cd40-49d9-a23b-e99a5dcaad09';
+    const ts = Date.now();
+    const seen = [];
+    globalThis.fetch = async (u) => {
+      seen.push(u);
+      if (u.includes(`/api/1/file/${fileId}/6/file`)) {
+        return { ok: false, status: 404, headers: { get: () => null } };
+      }
+      if (u.includes(`/api/1/file/${fileId}/7/file`)) {
+        return { ok: true, status: 200, headers: { get: () => 'image/png' }, arrayBuffer: async () => pngBytes.buffer };
+      }
+      return { ok: false, status: 404, headers: { get: () => null } };
+    };
+    const nextRes = makeRes();
+    await handler({
+      url: `/api/dashboard/image-proxy?url=${encodeURIComponent(`https://api.vrchat.cloud/api/1/file/${fileId}/6/file?t=${ts}`)}`,
+      destroyed: false,
+      on() {},
+      off() {},
+    }, nextRes.res);
+    assert.equal(nextRes.result().status, 200);
+    assert.equal(nextRes.result().headers['Content-Type'], 'image/png');
+    assert.ok(seen.some((u) => u.includes(`/api/1/file/${fileId}/7/file`)));
+
+    const fileId2 = 'file_c7c4b266-75ab-4e8d-9819-32f28cdf9f98';
+    seen.length = 0;
+    globalThis.fetch = async (u) => {
+      seen.push(u);
+      if (u.includes(`/api/1/image/${fileId2}/1/256`)) {
+        return { ok: true, status: 200, headers: { get: () => 'image/png' }, arrayBuffer: async () => pngBytes.buffer };
+      }
+      return { ok: false, status: 404, headers: { get: () => null } };
+    };
+    const thumbRes = makeRes();
+    await handler({
+      url: `/api/dashboard/image-proxy?url=${encodeURIComponent(`https://api.vrchat.cloud/api/1/file/${fileId2}/1/file?t=${ts}`)}`,
+      destroyed: false,
+      on() {},
+      off() {},
+    }, thumbRes.res);
+    assert.equal(thumbRes.result().status, 200);
+    assert.equal(thumbRes.result().headers['Content-Type'], 'image/png');
+    assert.equal(seen.length, 3);
+    assert.ok(seen[1].includes(`/api/1/file/${fileId2}/2/file`));
+    assert.ok(seen[2].includes(`/api/1/image/${fileId2}/1/256`));
+  });
+
+  it('returns 404 text/plain instead of SVG when fallback=404 is requested', async () => {
+    const handler = createHarness();
+    const ts = Date.now();
+    globalThis.fetch = async () => ({ ok: false, status: 404, headers: { get: () => null } });
+    const url = `https://api.vrchat.cloud/api/1/file/file_99999999-1234-1234-1234-1234567890ab/3/file?t=${ts}`;
+    const first = makeRes();
+    await handler({
+      url: `/api/dashboard/image-proxy?url=${encodeURIComponent(url)}&fallback=404`,
+      destroyed: false,
+      on() {},
+      off() {},
+    }, first.res);
+    assert.equal(first.result().status, 404);
+    assert.equal(first.result().headers['Content-Type'], 'text/plain');
+    assert.equal(first.result().headers['X-Content-Type-Options'], 'nosniff');
+
+    const second = makeRes();
+    await handler({
+      url: `/api/dashboard/image-proxy?url=${encodeURIComponent(url)}`,
+      destroyed: false,
+      on() {},
+      off() {},
+    }, second.res);
+    assert.equal(second.result().status, 200);
+    assert.equal(second.result().headers['Content-Type'], 'image/svg+xml');
+
+    const third = makeRes();
+    await handler({
+      url: `/api/dashboard/image-proxy?url=${encodeURIComponent(url)}&fallback=404`,
+      destroyed: false,
+      on() {},
+      off() {},
+    }, third.res);
+    assert.equal(third.result().status, 404);
   });
 });

@@ -6,7 +6,7 @@ export default function register(api) {
       targetId = me?.id;
     }
     if (!targetId) throw new Error('Unable to determine target user id');
-    const data = await api.vrchat.fetch(`/users/${targetId}/groups`);
+    const data = await api.vrchat.fetch(`/users/${encodeURIComponent(targetId)}/groups`);
     const groups = (data || []).map((g) => {
       const item = {};
       if (g.groupId !== undefined && g.groupId !== null) item.groupId = g.groupId;
@@ -28,7 +28,7 @@ export default function register(api) {
           const i = idx++;
           const g = groups[i];
           try {
-            const d = await api.vrchat.fetch(`/groups/${g.groupId}`);
+            const d = await api.vrchat.fetch(`/groups/${encodeURIComponent(g.groupId)}`);
             if (d) {
               if (d.description) g.description = d.description;
               if (d.isVerified !== undefined && d.isVerified !== null) g.isVerified = d.isVerified;
@@ -44,7 +44,7 @@ export default function register(api) {
   async function resolveUserName(userId) {
     if (!userId) return null;
     try {
-      const u = await api.vrchat.fetch(`/users/${userId}`);
+      const u = await api.vrchat.fetch(`/users/${encodeURIComponent(userId)}`);
       return (u && u.displayName) || null;
     } catch (e) {
       return null;
@@ -53,7 +53,7 @@ export default function register(api) {
 
   async function handleGetGroupInfo({ groupId, includeAnnouncement }) {
     if (!groupId) throw new Error('groupId is required');
-    const d = await api.vrchat.fetch(`/groups/${groupId}`);
+    const d = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}`);
     const result = { groupId: d.id };
     if (d.name !== undefined && d.name !== null) result.name = d.name;
     if (d.shortCode !== undefined && d.shortCode !== null) result.shortCode = d.shortCode;
@@ -67,7 +67,7 @@ export default function register(api) {
     if (d.allowGroupJoinPrompt !== undefined && d.allowGroupJoinPrompt !== null) result.allowGroupJoinPrompt = d.allowGroupJoinPrompt;
     if (includeAnnouncement) {
       try {
-        const a = await api.vrchat.fetch(`/groups/${groupId}/announcement`);
+        const a = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/announcement`);
         if (a && typeof a === 'object' && a.text) {
           result.announcement = {
             id: a.id, title: a.title, text: a.text,
@@ -87,7 +87,7 @@ export default function register(api) {
 
   async function handleGetGroupInstances({ groupId }) {
     if (!groupId) throw new Error('groupId is required');
-    const data = await api.vrchat.fetch(`/groups/${groupId}/instances`);
+    const data = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/instances`);
     const instances = (data || []).map((inst) => ({
       instanceId: inst.instanceId,
       location: inst.location,
@@ -104,7 +104,7 @@ export default function register(api) {
   async function handleGetGroupAnnouncement({ groupId }) {
     if (!groupId) throw new Error('groupId is required');
     try {
-      const d = await api.vrchat.fetch(`/groups/${groupId}/announcement`);
+      const d = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/announcement`);
       if (!d || typeof d !== 'object' || !d.text) {
         return { groupId, announcement: null };
       }
@@ -133,7 +133,7 @@ export default function register(api) {
    * 返回 null = 有权限可写；否则返回一个**应直接回给调用方**的拒绝结果。
    */
   async function checkAnnouncementPermission(groupId) {
-    const g = await api.vrchat.fetch(`/groups/${groupId}`);
+    const g = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}`);
     const permissions = Array.isArray(g?.myMember?.permissions) ? g.myMember.permissions : [];
     if (!permissions.includes('group-announcement-manage')) {
       return {
@@ -172,7 +172,7 @@ export default function register(api) {
     // （服务端收到的是 JSON 字符串字面量而不是对象）。headers 也不必给——fetch 只读 method/body。
     let a;
     try {
-      a = await api.vrchat.fetch(`/groups/${groupId}/announcement`, { method: 'POST', body });
+      a = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/announcement`, { method: 'POST', body });
     } catch (e) {
       // 服务端 400 的原因（正文超长 / 含不被接受的字符等）原样带出来，
       // 别让上层只看到 "400 /groups/xxx/announcement" 去猜。
@@ -213,7 +213,7 @@ export default function register(api) {
     }
     const denied = await checkAnnouncementPermission(groupId);
     if (denied) return { ...denied, deleted: false };
-    await api.vrchat.fetch(`/groups/${groupId}/announcement`, { method: 'DELETE' });
+    await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/announcement`, { method: 'DELETE' });
     return { groupId, deleted: true };
   }
 
@@ -250,7 +250,7 @@ export default function register(api) {
     else if (publicOnly === false || publicOnly === 'false') q.push('publicOnly=false');
     let data;
     try {
-      data = await api.vrchat.fetch(`/groups/${groupId}/posts${q.length ? `?${q.join('&')}` : ''}`);
+      data = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/posts${q.length ? `?${q.join('&')}` : ''}`);
     } catch (e) {
       // 与 get_group_announcement 同口径：非成员 / 无帖子不是故障，回空态不抛错
       if (e.status === 403 || e.status === 404) return { groupId, total: 0, count: 0, posts: [] };
@@ -303,7 +303,7 @@ export default function register(api) {
     if (roleIds && (!Array.isArray(roleIds) || roleIds.length > 0)) body.roleIds = roleIds;
     let p;
     try {
-      p = await api.vrchat.fetch(`/groups/${groupId}/posts`, { method: 'POST', body });
+      p = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/posts`, { method: 'POST', body });
     } catch (e) {
       const reason = e?.response?.error?.message;
       if (e?.status === 400 && typeof reason === 'string' && reason) {
@@ -351,7 +351,7 @@ export default function register(api) {
     if (denied) return { ...denied, updated: false };
     let p;
     try {
-      p = await api.vrchat.fetch(`/groups/${groupId}/posts/${postId}`, { method: 'PUT', body: edits });
+      p = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/posts/${encodeURIComponent(postId)}`, { method: 'PUT', body: edits });
     } catch (e) {
       const reason = e?.response?.error?.message;
       if (e?.status === 400 && typeof reason === 'string' && reason) {
@@ -390,7 +390,7 @@ export default function register(api) {
     }
     const denied = await checkAnnouncementPermission(groupId);
     if (denied) return { ...denied, deleted: false };
-    await api.vrchat.fetch(`/groups/${groupId}/posts/${postId}`, { method: 'DELETE' });
+    await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/posts/${encodeURIComponent(postId)}`, { method: 'DELETE' });
     return { groupId, postId, deleted: true };
   }
 
@@ -414,7 +414,7 @@ export default function register(api) {
   async function handleJoinGroup({ groupId }) {
     if (!groupId) throw new Error('groupId is required');
     try {
-      const data = await api.vrchat.fetch(`/groups/${groupId}/join`, { method: 'POST' });
+      const data = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/join`, { method: 'POST' });
       return { groupId, joined: true, membership: data?.membershipId ? { membershipId: data.membershipId } : undefined };
     } catch (e) {
       if (e.status === 400 && typeof e.response?.error?.message === 'string' && e.response.error.message.includes('already a member')) {
@@ -430,7 +430,7 @@ export default function register(api) {
       return { groupId, confirmRequired: true, message: 'Leaving a group removes you from it. Pass confirm: true to actually leave.' };
     }
     try {
-      await api.vrchat.fetch(`/groups/${groupId}/leave`, { method: 'POST' });
+      await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/leave`, { method: 'POST' });
       return { groupId, left: true };
     } catch (e) {
       if (e.status === 403 || e.status === 404 || e.status === 400) return { groupId, left: false, notMember: true };
@@ -443,7 +443,7 @@ export default function register(api) {
     if (confirm !== true) {
       return { groupId, confirmRequired: true, message: 'This auto-joins the group, reads its announcement, then leaves (members see the join feed). Pass confirm: true to proceed.' };
     }
-    const g = await api.vrchat.fetch(`/groups/${groupId}`);
+    const g = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}`);
     const joinState = g?.joinState;
     if (joinState !== 'open') {
       return { groupId, joinState: joinState || 'unknown', peekable: false,
@@ -452,7 +452,7 @@ export default function register(api) {
     }
     let joinedNow = false;
     try {
-      await api.vrchat.fetch(`/groups/${groupId}/join`, { method: 'POST' });
+      await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/join`, { method: 'POST' });
       joinedNow = true;
     } catch (e) {
       if (!(e.status === 400 && typeof e.response?.error?.message === 'string' && e.response.error.message.includes('already a member'))) {
@@ -460,7 +460,7 @@ export default function register(api) {
       }
     }
     try {
-      const a = await api.vrchat.fetch(`/groups/${groupId}/announcement`);
+      const a = await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/announcement`);
       let announcement = null;
       if (a && typeof a === 'object' && a.text) {
         announcement = {
@@ -473,7 +473,7 @@ export default function register(api) {
       return { groupId, joinState, peekable: true, joinedNow, announcement };
     } finally {
       if (joinedNow) {
-        try { await api.vrchat.fetch(`/groups/${groupId}/leave`, { method: 'POST' }); } catch (e) { /* 退出失败忽略 */ }
+        try { await api.vrchat.fetch(`/groups/${encodeURIComponent(groupId)}/leave`, { method: 'POST' }); } catch (e) { /* 退出失败忽略 */ }
       }
     }
   }
@@ -532,7 +532,7 @@ export default function register(api) {
     const missing = ranked.filter((g) => backfillIds.has(g.groupId) && !cachedGids.includes(g.groupId));
     for (const g of missing) {
       try {
-        const d = await api.vrchat.fetch(`/groups/${g.groupId}`);
+        const d = await api.vrchat.fetch(`/groups/${encodeURIComponent(g.groupId)}`);
         if (d) {
           g.name = d.name || g.groupId;
           g.memberCount = d.memberCount || 0;
@@ -585,7 +585,7 @@ export default function register(api) {
       targetId = me?.id;
     }
     if (!targetId) throw new Error('Unable to determine target user id');
-    const data = await api.vrchat.fetch(`/users/${targetId}/groups/invited`);
+    const data = await api.vrchat.fetch(`/users/${encodeURIComponent(targetId)}/groups/invited`);
     const invites = (data || []).map((g) => ({
       groupId: g.groupId || g.id || null,
       name: g.name || '',
