@@ -261,6 +261,7 @@ export function persistSet(state, key, val, at = Date.now()) {
   return val;
 }
 
+// 25s 默认超时基于实测慢路径（playerList ~13.2s、gallery ~10.4s）留出余量，同时避免 inflight 永久卡死；传 0 可禁用超时。
 export function singleflight(state, key, fn, timeoutMs = 25_000) {
   if (!state) return Promise.resolve().then(fn);
   const inflight = state._inflight || (state._inflight = new Map());

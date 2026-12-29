@@ -298,13 +298,16 @@ describe('audit web-dashboard server/state.js', () => {
 describe('audit web-dashboard image-proxy security & resilience', () => {
   let origFetch;
   let origDir;
+  let origDbPath;
   let tmpDir;
 
   beforeEach(() => {
     origFetch = globalThis.fetch;
     origDir = process.env.VRC_MONITOR_DIR;
+    origDbPath = process.env.VRC_MONITOR_DB_PATH;
     tmpDir = mkdtempSync(path.join(tmpdir(), 'vrc-audit-img-'));
     process.env.VRC_MONITOR_DIR = tmpDir;
+    delete process.env.VRC_MONITOR_DB_PATH;
     resetImageProxyState();
   });
 
@@ -312,6 +315,8 @@ describe('audit web-dashboard image-proxy security & resilience', () => {
     globalThis.fetch = origFetch;
     if (origDir === undefined) delete process.env.VRC_MONITOR_DIR;
     else process.env.VRC_MONITOR_DIR = origDir;
+    if (origDbPath === undefined) delete process.env.VRC_MONITOR_DB_PATH;
+    else process.env.VRC_MONITOR_DB_PATH = origDbPath;
     resetImageProxyState();
     rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -337,7 +342,7 @@ describe('audit web-dashboard image-proxy security & resilience', () => {
 
     const seenOpts = [];
     globalThis.fetch = async (u, opts) => {
-      seenOpts.push({ u, redirect: opts.redirect });
+      seenOpts.push({ u, redirect: opts.redirect, accept: opts.headers?.Accept || '' });
       return {
         ok: false,
         status: 302,
@@ -354,6 +359,8 @@ describe('audit web-dashboard image-proxy security & resilience', () => {
     }, r.res);
     assert.equal(seenOpts.length, 1);
     assert.equal(seenOpts[0].redirect, 'manual');
+    assert.ok(!seenOpts[0].accept.includes('image/avif'), 'Accept must not request disallowed image/avif');
+    assert.ok(!seenOpts[0].accept.includes('image/apng'), 'Accept must not request disallowed image/apng');
     assert.equal(r.out().status, 403);
     assert.equal(r.out().headers['X-Content-Type-Options'], 'nosniff');
     assert.ok(extFailures.some((e) => e.op === 'redirect-blocked'));
@@ -503,9 +510,10 @@ describe('audit web-dashboard image-proxy security & resilience', () => {
     assert.equal(rOk.out().status, 200);
     assert.equal(rOk.out().headers['Content-Type'], 'image/png');
     assert.equal(rOk.out().headers['X-Content-Type-Options'], 'nosniff');
-    const cacheDir = path.join(tmpDir, 'img-cache');
+    const cacheDir = path.join(tmpDir, 'data', 'img-cache');
     assert.ok(existsSync(cacheDir));
     assert.ok(readdirSync(cacheDir).some((f) => f.endsWith('.png')));
+    assert.ok(!existsSync(path.join(tmpDir, 'img-cache')));
     assert.ok(extFailures.length >= 2);
   });
 });

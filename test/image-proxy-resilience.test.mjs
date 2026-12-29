@@ -2,6 +2,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import {
   registerImageProxyRoutes,
   resetImageProxyState,
@@ -54,15 +57,28 @@ function makeRes() {
 
 describe('image-proxy resilience', () => {
   let origFetch;
+  let origDir;
+  let origDbPath;
+  let tmpDir;
 
   beforeEach(() => {
     origFetch = globalThis.fetch;
+    origDir = process.env.VRC_MONITOR_DIR;
+    origDbPath = process.env.VRC_MONITOR_DB_PATH;
+    tmpDir = mkdtempSync(path.join(tmpdir(), 'vrc-img-resilience-'));
+    process.env.VRC_MONITOR_DIR = tmpDir;
+    delete process.env.VRC_MONITOR_DB_PATH;
     resetImageProxyState();
   });
 
   afterEach(() => {
     globalThis.fetch = origFetch;
+    if (origDir === undefined) delete process.env.VRC_MONITOR_DIR;
+    else process.env.VRC_MONITOR_DIR = origDir;
+    if (origDbPath === undefined) delete process.env.VRC_MONITOR_DB_PATH;
+    else process.env.VRC_MONITOR_DB_PATH = origDbPath;
     resetImageProxyState();
+    rmSync(tmpDir, { recursive: true, force: true });
   });
 
   it('deduplicates concurrent in-flight requests for the same URL into one upstream fetch', async () => {

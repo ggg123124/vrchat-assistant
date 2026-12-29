@@ -36,7 +36,7 @@ const DISK_TTL = 30 * 24 * 60 * 60 * 1000;
 
 function getCacheDir() {
   if (process.env.VRC_MONITOR_DIR) {
-    return path.join(process.env.VRC_MONITOR_DIR, 'img-cache');
+    return path.join(process.env.VRC_MONITOR_DIR, 'data', 'img-cache');
   }
   if (process.env.VRC_MONITOR_DB_PATH) {
     return path.join(path.dirname(process.env.VRC_MONITOR_DB_PATH), 'img-cache');
@@ -388,7 +388,7 @@ async function fetchOnce(initialUrl) {
       resp = await fetch(currentUrl, {
         headers: {
           'User-Agent': 'VRCX-Web-Dashboard/1.0',
-          'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          'Accept': 'image/webp,image/png,image/jpeg,image/gif,*/*;q=0.8',
         },
         redirect: 'manual',
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
