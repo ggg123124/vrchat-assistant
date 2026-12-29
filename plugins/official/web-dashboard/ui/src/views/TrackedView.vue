@@ -1613,8 +1613,8 @@ function resetRosterFilters() {
 .tk-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tk-direct-err { margin: 0; font-size: 12px; color: var(--danger); }
 
-/* Mobile <= 900px */
-@media (max-width: 900px) {
+/* Mobile <= 860px */
+@media (max-width: 860px) {
   .tk-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .tk-split { grid-template-columns: 1fr; }
   .tk-stage { display: none; }

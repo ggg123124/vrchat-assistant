@@ -479,12 +479,9 @@ onMounted(load);
   .ch-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 860px) {
   .bar-val,
   .day-val { opacity: 1; }
-}
-
-@media (max-width: 899px) {
   .ch-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .ch-kpis :deep(.ui-stat) { padding: 10px 12px; }
   .ch-kpis :deep(.ui-stat__value) { font-size: clamp(14px, 3.9vw, 18px); white-space: nowrap; word-break: keep-all; }
